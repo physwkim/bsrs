@@ -21,7 +21,6 @@ use async_trait::async_trait;
 use epics_base_rs::server::snapshot::{ControlInfo, DbrClass, DisplayInfo, Snapshot};
 use epics_base_rs::types::WallTime;
 use epics_ca_rs::client::{CaClient, ChannelInfo};
-use epics_ca_rs::protocol::ECA_DISCONN;
 use epics_ca_rs::{estdlib, CaError, DbFieldType, EpicsValue, PvString};
 use std::array;
 use std::collections::HashMap;
@@ -797,7 +796,7 @@ async fn forward_monitor<T>(
                     cb(&v, ts, Some(alarm_severity(snap.alarm.severity)));
                 }
             }
-            Some(Err(CaError::ServerError(ECA_DISCONN))) => {}
+            Some(Err(CaError::Disconnected)) => {}
             Some(Err(_)) | None => return,
         }
     }
