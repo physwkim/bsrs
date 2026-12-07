@@ -1,9 +1,9 @@
 //! `PvaMonitorSource` — drives a PVA monitor on a single PV and emits one
 //! `Frame` per monitor event.
 //!
-//! - **Generic path**: `PvaClient::pvmonitor` (decoded `PvField`). Works for
-//!   any PV type. `pv_field_to_bytes` walks the structure and extracts a
-//!   payload.
+//! - **Generic path**: `PvaClient::pvmonitor_events` (decoded `PvField`).
+//!   Works for any PV type. `pv_field_to_bytes` walks the structure and
+//!   extracts a payload.
 //! - **NTNDArray fast path**: when the field is `Structure` whose `value`
 //!   union carries a `ScalarArrayTyped`, we emit the underlying `PvArray<T>` as
 //!   `Bytes` via `Bytes::from_owner` — **zero-copy** (the bytes share the
@@ -15,6 +15,7 @@ use crate::protocols_async::{Frame, FrameSource};
 use async_trait::async_trait;
 use bytes::Bytes;
 use epics_pva_rs::client::PvaClient;
+use epics_pva_rs::client_native::ops_v2::{MonitorEvent, MonitorEventMask};
 use epics_pva_rs::pvdata::{PvArray, TypedScalarArray};
 use epics_pva_rs::{PvField, PvStructure, ScalarValue};
 use futures::stream::{BoxStream, StreamExt};
@@ -81,8 +82,11 @@ impl FrameSource for PvaMonitorSource {
         let seq = self.seq.clone();
         let cancel = self.cancel.clone();
         tokio::spawn(async move {
-            let cb = move |field: &PvField| {
-                if let Some(payload) = pv_field_to_bytes(field) {
+            let cb = move |ev: MonitorEvent| {
+                let MonitorEvent::Data { value: field, .. } = ev else {
+                    return;
+                };
+                if let Some(payload) = pv_field_to_bytes(&field) {
                     let n = seq.fetch_add(1, Ordering::SeqCst);
                     let f = Frame {
                         payload,
@@ -97,7 +101,7 @@ impl FrameSource for PvaMonitorSource {
                     let _ = tx.try_send(f);
                 }
             };
-            let monitor = client.pvmonitor(&pv, cb);
+            let monitor = client.pvmonitor_events(&pv, None, MonitorEventMask::default(), cb);
             tokio::select! {
                 _ = cancel.cancelled() => {}
                 r = monitor => {
