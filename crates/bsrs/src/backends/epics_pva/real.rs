@@ -9,7 +9,9 @@ use crate::event_model::{make_datakey, DataKey, Dtype, Limits, LimitsRange, Sign
 use crate::protocols_async::{PutCompletion, ReadingValueCallback, SignalBackend};
 use async_trait::async_trait;
 use epics_pva_rs::client::PvaClient;
-use epics_pva_rs::client_native::ops_v2::{effective_typed_put_path, PutLeaf};
+use epics_pva_rs::client_native::ops_v2::{
+    effective_typed_put_path, MonitorEvent, MonitorEventMask, PutLeaf,
+};
 use epics_pva_rs::pv_request::{PvRequestBuilder, PvRequestExpr};
 use epics_pva_rs::pvdata::{FieldDesc, PvStructure, ScalarType, TypedScalarArray};
 use epics_pva_rs::{PvField, PvaError, ScalarValue};
@@ -1149,7 +1151,11 @@ async fn forward_monitor<T: 'static>(
     let mut warned = false;
     let name = pv.to_owned();
     let res = client
-        .pvmonitor_with_request(pv, &request, move |f: &PvField| {
+        .pvmonitor_events(pv, Some(&request), MonitorEventMask::default(), move |ev| {
+            let MonitorEvent::Data { value, .. } = ev else {
+                return;
+            };
+            let f = &value;
             let Some(v) = decode(f) else {
                 return;
             };
