@@ -6,9 +6,25 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-12
+
 ### Changed
 
-- EPICS backends move to epics-rs 0.38.0 from 0.37.0.
+- **Breaking**: EPICS backends move to epics-rs 0.38.0 from 0.37.0.
+  `pva_context`, `PvaMonitorSource::new` and `pv_field_to_bytes` take or
+  return `epics-pva-rs` types, so a crate passing its own must move too.
+
+### Known issues
+
+Both are in the mini-beamline examples and predate this release.
+
+- `examples/mini_beamline/06_dcm_energy.lua` opens the `bo` record
+  `mini:KohzuModeBO` with `ca_motor`, which fails with "cannot be coerced
+  to float".
+- A DCM energy scan against the mini-beamline IOC (epics-rs 0.37.0 and
+  0.38.0) stalls after its first point with `mini:KohzuMoving` Busy. On a
+  freshly started IOC the sequencer is in Manual mode and never completes
+  a `mini:BraggEAO` put, so `dcm:move_energy_keV` waits without limit.
 
 ## [0.6.3] - 2026-12-07
 
