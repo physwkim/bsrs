@@ -47,6 +47,9 @@
 //! - `Admin` (`permissions_*`, `manager_kill`, ...) — only for
 //!   `admin = true` groups.
 //!
+//! - A group's optional `allowed_methods` narrows it to the methods
+//!   listed; the rules above still apply to those.
+//!
 //! Callers identify themselves by `params.api_key`; without one, the
 //! caller resolves to `default_group`.
 //!

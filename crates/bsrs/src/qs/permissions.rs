@@ -25,15 +25,26 @@
 //! allowed_plans   = [".*"]
 //! allowed_devices = [".*"]
 //!
+//! [user_groups.gate]
+//! allowed_plans   = [".*"]
+//! allowed_devices = [".*"]
+//! allowed_methods = ["status", "queue_get", "queue_item_add", "queue_start"]
+//!
 //! [api_keys]
 //! "k-primary-abc" = "primary"
 //! "k-viewer-xyz"  = "viewer"
 //! "k-admin-001"   = "admin"
+//! "k-gate-007"    = "gate"
 //! ```
 //!
 //! Callers identify themselves by adding `"api_key": "k-..."` to the
 //! JSON-RPC `params`. Without an api_key, the request is treated as
 //! `default_group`.
+//!
+//! `allowed_methods`, when present, is the exact set of method names the
+//! group may call; any other method is denied before the class rules
+//! below, which still apply to the methods it lists. Absent, the class
+//! rules alone decide. A name no method has fails the load.
 //!
 //! ## Method classes
 //!
@@ -55,7 +66,7 @@
 use regex::Regex;
 use serde::Deserialize;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
@@ -86,8 +97,8 @@ pub fn classify(method: &str) -> MethodClass {
         // Read-only / informational.
         "ping" | "status" | "config_get" | "queue_get" | "history_get" | "plans_allowed"
         | "plans_existing" | "devices_allowed" | "devices_existing" | "device_inspect"
-        | "lock_info" | "task_status" | "task_result" | "permissions_get" | "manager_test"
-        | "manager_version" | "re_runs" => MethodClass::Info,
+        | "queue_item_get" | "lock_info" | "task_status" | "task_result" | "permissions_get"
+        | "manager_test" | "manager_version" | "re_runs" => MethodClass::Info,
 
         // Queue add — plan-name-checked.
         "queue_item_add" | "queue_item_add_batch" | "queue_item_execute" | "queue_item_update" => {
@@ -154,6 +165,8 @@ struct GroupFile {
     allowed_plans: Vec<String>,
     #[serde(default)]
     allowed_devices: Vec<String>,
+    #[serde(default)]
+    allowed_methods: Option<Vec<String>>,
 }
 
 /// Resolved per-group policy with compiled regexes.
@@ -167,6 +180,9 @@ pub struct GroupPolicy {
     pub allowed_plans: Vec<Regex>,
     /// Regexes; a device name passes if any matches.
     pub allowed_devices: Vec<Regex>,
+    /// Exact method names the group may call; `None` allows every method
+    /// the class rules allow.
+    pub allowed_methods: Option<HashSet<String>>,
 }
 
 impl GroupPolicy {
@@ -176,6 +192,7 @@ impl GroupPolicy {
             admin: true,
             allowed_plans: vec![Regex::new(".*").unwrap()],
             allowed_devices: vec![Regex::new(".*").unwrap()],
+            allowed_methods: None,
         }
     }
     fn permissive_primary() -> Self {
@@ -184,6 +201,7 @@ impl GroupPolicy {
             admin: false,
             allowed_plans: vec![Regex::new(".*").unwrap()],
             allowed_devices: vec![Regex::new(".*").unwrap()],
+            allowed_methods: None,
         }
     }
     fn from_file(g: &GroupFile) -> Result<Self, String> {
@@ -192,11 +210,23 @@ impl GroupPolicy {
                 .map(|s| Regex::new(s).map_err(|e| format!("regex {s:?}: {e}")))
                 .collect()
         };
+        if let Some(m) = g
+            .allowed_methods
+            .iter()
+            .flatten()
+            .find(|m| classify(m) == MethodClass::Unknown)
+        {
+            return Err(format!("allowed_methods: no method named {m:?}"));
+        }
         Ok(Self {
             read_only: g.read_only,
             admin: g.admin,
             allowed_plans: to_re(&g.allowed_plans)?,
             allowed_devices: to_re(&g.allowed_devices)?,
+            allowed_methods: g
+                .allowed_methods
+                .as_ref()
+                .map(|ms| ms.iter().cloned().collect()),
         })
     }
     fn plan_allowed(&self, name: &str) -> bool {
@@ -303,7 +333,9 @@ impl Permissions {
         g.default_group.clone()
     }
 
-    /// Authorize `method` for `group`. On `QueueAdd`, also validate
+    /// Authorize `method` for `group`: first the group's
+    /// `allowed_methods`, if it has one, then the method's class. On
+    /// `QueueAdd`, also validate
     /// **every** plan name in `params["item"]["name"]` /
     /// `params["items"][].name` (queueserver convention) — denying if
     /// *any* item is outside the group's `allowed_plans`.
@@ -320,6 +352,13 @@ impl Permissions {
         let policy = g.groups.get(group).ok_or_else(|| {
             format!("RBAC: caller's group {group:?} is not configured in permissions.toml")
         })?;
+        if let Some(methods) = &policy.allowed_methods {
+            if !methods.contains(method) {
+                return Err(format!(
+                    "RBAC: group {group:?} may not call '{method}' (allowed_methods)"
+                ));
+            }
+        }
         match classify(method) {
             MethodClass::Info | MethodClass::Lock => Ok(()),
             MethodClass::Unknown => Ok(()),
@@ -433,6 +472,11 @@ impl Permissions {
                     "allowed_devices": p.allowed_devices.iter().map(|r| r.as_str()).collect::<Vec<_>>(),
                     "read_only": p.read_only,
                     "admin": p.admin,
+                    "allowed_methods": p.allowed_methods.as_ref().map(|ms| {
+                        let mut ms: Vec<&str> = ms.iter().map(String::as_str).collect();
+                        ms.sort_unstable();
+                        ms
+                    }),
                 }),
             );
         }
@@ -611,11 +655,89 @@ mod tests {
         assert_eq!(classify("does_not_exist"), MethodClass::Unknown);
     }
 
+    fn load(toml: &str) -> Result<Permissions, String> {
+        let path = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(path.path(), toml).unwrap();
+        Permissions::load_from_file(path.path())
+    }
+
+    const METHOD_LIST: &str = r#"
+        default_group = "primary"
+        [user_groups.primary]
+        allowed_plans = [".*"]
+        [user_groups.gate]
+        allowed_plans = ["count"]
+        allowed_methods = ["status", "queue_item_add", "lua_eval"]
+    "#;
+
+    #[test]
+    fn allowed_methods_admits_listed_methods() {
+        let p = load(METHOD_LIST).unwrap();
+        assert!(p.check("status", &json!({}), "gate").is_ok());
+        assert!(p
+            .check(
+                "queue_item_add",
+                &json!({"item": {"name": "count"}}),
+                "gate"
+            )
+            .is_ok());
+    }
+
+    #[test]
+    fn allowed_methods_refuses_unlisted_methods() {
+        let p = load(METHOD_LIST).unwrap();
+        let r = p.check("queue_start", &json!({}), "gate");
+        assert!(r.unwrap_err().contains("allowed_methods"));
+        // Even a method every class rule allows.
+        assert!(p.check("ping", &json!({}), "gate").is_err());
+    }
+
+    #[test]
+    fn allowed_methods_absent_keeps_class_rules() {
+        let p = load(METHOD_LIST).unwrap();
+        assert!(p.check("queue_start", &json!({}), "primary").is_ok());
+        assert!(p.check("ping", &json!({}), "primary").is_ok());
+        assert!(p.check("lua_eval", &json!({}), "primary").is_err());
+    }
+
+    #[test]
+    fn allowed_methods_never_widens_the_class_rules() {
+        let p = load(METHOD_LIST).unwrap();
+        // Listed, but admin-class for a non-admin group.
+        assert!(p.check("lua_eval", &json!({}), "gate").is_err());
+        // Listed, but the plan is outside allowed_plans.
+        assert!(p
+            .check("queue_item_add", &json!({"item": {"name": "fly"}}), "gate")
+            .is_err());
+    }
+
+    #[test]
+    fn allowed_methods_with_an_unknown_name_fails_the_load() {
+        let r = load(
+            r#"
+            default_group = "gate"
+            [user_groups.gate]
+            allowed_methods = ["status", "queue_strat"]
+        "#,
+        );
+        let e = r.err().expect("load must fail");
+        assert!(e.contains("queue_strat"), "{e}");
+    }
+
     #[test]
     fn snapshot_shape() {
         let p = Permissions::permissive();
         let snap = p.snapshot_for_get();
         assert!(snap.get("user_groups").is_some());
         assert!(snap["user_groups"]["primary"]["allowed_plans"].is_array());
+        let snap = load(METHOD_LIST).unwrap().snapshot_for_get();
+        assert_eq!(
+            snap["user_groups"]["gate"]["allowed_methods"],
+            json!(["lua_eval", "queue_item_add", "status"])
+        );
+        assert_eq!(
+            snap["user_groups"]["primary"]["allowed_methods"],
+            serde_json::Value::Null
+        );
     }
 }

@@ -3104,6 +3104,45 @@ async fn request_pub_publishes_admitted_requests_without_credentials() {
     tokio::time::sleep(Duration::from_millis(300)).await;
 }
 
+// A group's allowed_methods is enforced on the wire: a listed method runs,
+// an unlisted one is refused as a permission failure, and a group without
+// a list is not affected.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rbac_allowed_methods_limits_a_group_to_its_list() {
+    let toml = r#"
+        default_group = "primary"
+        [user_groups.primary]
+        allowed_plans = [".*"]
+        allowed_devices = [".*"]
+        [user_groups.gate]
+        allowed_plans = [".*"]
+        allowed_devices = [".*"]
+        allowed_methods = ["status", "queue_get"]
+        [api_keys]
+        "gate-key" = "gate"
+    "#;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("permissions.toml");
+    std::fs::write(&path, toml).unwrap();
+    let shutdown = spawn_server_with_perms(Registry::new(), path);
+    let req = req_socket(shutdown.control_endpoint());
+
+    let r = rpc(&req, "status", json!({"api_key": "gate-key"}));
+    assert_eq!(r["success"], true, "{r}");
+    let r = rpc(&req, "queue_clear", json!({"api_key": "gate-key"}));
+    assert_eq!(r["success"], false, "{r}");
+    assert!(
+        r["msg"].as_str().unwrap().contains("allowed_methods"),
+        "{r}"
+    );
+    // No key: the default group has no list.
+    let r = rpc(&req, "queue_clear", json!({}));
+    assert_eq!(r["success"], true, "{r}");
+
+    shutdown.shutdown();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+}
+
 // With a CURVE key the request stream is a CURVE server too: a subscriber
 // holding the server's public key receives it, a plaintext one does not.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
