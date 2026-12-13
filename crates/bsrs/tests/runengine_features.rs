@@ -3756,6 +3756,35 @@ async fn halt_during_sleep_exits_halt() {
     assert_eq!(r.exit_status, "halt");
 }
 
+/// Once an interrupted run has ended the engine is idle, as bluesky's
+/// `RE.state` is: its abort/halt/stop flags stay set until the next run
+/// starts, and a caller that asks whether a plan runs must not read them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_interrupted_run_leaves_the_engine_idle() {
+    for name in ["abort", "halt", "stop"] {
+        let re = Arc::new(RunEngine::new(vec![]));
+        let plan = plan_box(async_stream::stream! {
+            yield Msg::OpenRun(Default::default());
+            yield Msg::Sleep(Duration::from_secs(30));
+            yield Msg::CloseRun { exit_status: "success".into(), reason: None };
+        });
+        let re2 = re.clone();
+        let run = tokio::spawn(async move { re2.run_async(plan).await });
+        wait_for_state(&re, EngineRunState::Running).await;
+        match name {
+            "abort" => re.abort("user abort"),
+            "halt" => re.halt("user halt"),
+            _ => re.stop(),
+        }
+        tokio::time::timeout(Duration::from_secs(5), run)
+            .await
+            .expect("run hung after interrupt")
+            .expect("join failed")
+            .expect("run errored");
+        assert_eq!(re.state(), EngineRunState::Idle, "after {name}");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // `stop`/`abort` are thrown into the plan (bluesky `RequestStop`/`RequestAbort`
 // thrown at the generator's `yield`), so `finalize_wrapper`/`contingency_wrapper`

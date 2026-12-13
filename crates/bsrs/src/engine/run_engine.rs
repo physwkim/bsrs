@@ -1024,7 +1024,14 @@ impl RunEngine {
     }
 
     /// Current engine run-state. Bluesky's `RE.state`.
+    ///
+    /// Outside `run_async` the engine is `Idle` whatever its flags say: the
+    /// abort/halt/stop and pause flags belong to a run and are reset only when
+    /// the next one starts, so after an aborted run they still read set.
     pub fn state(&self) -> EngineRunState {
+        if !self.ctl.is_running.load(Ordering::SeqCst) {
+            return EngineRunState::Idle;
+        }
         if self.is_halting.load(Ordering::SeqCst) {
             return EngineRunState::Halting;
         }
@@ -1034,10 +1041,7 @@ impl RunEngine {
         if self.ctl.is_paused.load(Ordering::SeqCst) {
             return EngineRunState::Paused;
         }
-        if self.ctl.is_running.load(Ordering::SeqCst) {
-            return EngineRunState::Running;
-        }
-        EngineRunState::Idle
+        EngineRunState::Running
     }
 
     /// Read the persistent metadata dict (`bluesky.RE.md`). Cheap clone.

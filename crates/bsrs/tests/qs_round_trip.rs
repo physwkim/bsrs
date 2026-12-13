@@ -2221,6 +2221,99 @@ async fn re_pause_rejected_when_no_plan_running() {
     tokio::time::sleep(Duration::from_millis(300)).await;
 }
 
+/// After an aborted run nothing runs: `re_pause`, `re_abort` and `re_stop`
+/// are refused, no pause latches onto the next plan, and the environment
+/// closes as from any idle engine.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn run_control_after_an_aborted_run_is_refused() {
+    let mut reg = Registry::new();
+    register_pausable_loop(&mut reg, "pausable_loop");
+    let shutdown = spawn_server(reg);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let req = req_socket(shutdown.control_endpoint());
+    rpc(&req, "environment_open", json!({}));
+
+    let r = rpc(&req, "re_abort", json!({}));
+    assert_eq!(r["success"], false, "nothing to abort yet: {r}");
+
+    let item = json!({"item": {"name": "pausable_loop", "args": []}});
+    rpc(&req, "queue_item_add", item.clone());
+    rpc(&req, "queue_start", json!({}));
+    poll_status(&req, |s| s["manager_state"] == "executing_queue").await;
+    let r = rpc(&req, "re_abort", json!({}));
+    assert_eq!(r["success"], true, "{r}");
+    let r = poll_status(&req, |s| s["manager_state"] == "idle").await;
+    assert_eq!(r["manager_state"], "idle", "{r}");
+
+    for method in ["re_pause", "re_abort", "re_stop"] {
+        let r = rpc(&req, method, json!({"option": "immediate"}));
+        assert_eq!(r["success"], false, "{method} after the abort: {r}");
+        assert!(
+            r["msg"].as_str().unwrap().contains("no plan is running"),
+            "{r}"
+        );
+    }
+    let r = rpc(&req, "status", json!({}));
+    assert_eq!(r["pause_pending"], false, "{r}");
+
+    // The next plan runs unpaused, with no pause reported pending.
+    rpc(&req, "queue_item_add", item);
+    rpc(&req, "queue_start", json!({}));
+    let r = poll_status(&req, |s| s["manager_state"] == "executing_queue").await;
+    assert_eq!(r["pause_pending"], false, "{r}");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let r = rpc(&req, "status", json!({}));
+    assert_eq!(r["manager_state"], "executing_queue", "{r}");
+    rpc(&req, "re_abort", json!({}));
+    poll_status(&req, |s| s["manager_state"] == "idle").await;
+
+    let r = rpc(&req, "environment_close", json!({}));
+    assert_eq!(
+        r["success"], true,
+        "an aborted run leaves the engine idle: {r}"
+    );
+
+    shutdown.shutdown();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+}
+
+/// A paused plan is not paused again, as bluesky-queueserver pauses only a
+/// running engine; the refusal leaves it paused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn re_pause_of_a_paused_plan_is_refused() {
+    let mut reg = Registry::new();
+    register_pausable_loop(&mut reg, "pausable_loop");
+    let shutdown = spawn_server(reg);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let req = req_socket(shutdown.control_endpoint());
+    rpc(&req, "environment_open", json!({}));
+    rpc(
+        &req,
+        "queue_item_add",
+        json!({"item": {"name": "pausable_loop", "args": []}}),
+    );
+    rpc(&req, "queue_start", json!({}));
+    poll_status(&req, |s| s["manager_state"] == "executing_queue").await;
+    let r = rpc(&req, "re_pause", json!({"option": "immediate"}));
+    assert_eq!(r["success"], true, "{r}");
+    poll_status(&req, |s| s["manager_state"] == "paused").await;
+
+    let r = rpc(&req, "re_pause", json!({"option": "immediate"}));
+    assert_eq!(r["success"], false, "{r}");
+    assert!(r["msg"].as_str().unwrap().contains("already paused"), "{r}");
+    let r = rpc(&req, "status", json!({}));
+    assert_eq!(r["manager_state"], "paused", "{r}");
+    assert_eq!(r["pause_pending"], false, "{r}");
+
+    let r = rpc(&req, "re_abort", json!({}));
+    assert_eq!(r["success"], true, "a paused plan is aborted: {r}");
+    let r = poll_status(&req, |s| s["manager_state"] == "idle").await;
+    assert_eq!(r["manager_state"], "idle", "{r}");
+
+    shutdown.shutdown();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn queue_autostart_param_is_validated() {
     let reg = Registry::new();

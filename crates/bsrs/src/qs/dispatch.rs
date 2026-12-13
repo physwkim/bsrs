@@ -305,17 +305,15 @@ fn dispatch_admitted(
             state.lock().unwrap().pause_pending = false;
             re_with(&engine, rt, |re| re.resume())
         }
-        "re_abort" => {
+        "re_abort" => re_running(&engine, rt, "re_abort", |re| {
+            re.abort("user abort");
             state.lock().unwrap().pause_pending = false;
-            re_with(&engine, rt, |re| {
-                re.abort("user abort");
-            })
-        }
-        "re_halt" => {
+        }),
+        "re_halt" => re_running(&engine, rt, "re_halt", |re| {
+            re.halt("user halt");
             state.lock().unwrap().pause_pending = false;
-            re_with(&engine, rt, |re| re.halt("user halt"))
-        }
-        "re_stop" => re_with(&engine, rt, |re| re.stop()),
+        }),
+        "re_stop" => re_running(&engine, rt, "re_stop", |re| re.stop()),
         "re_runs" => re_runs(&state, &req.params),
         "re_metadata" => re_metadata(&engine, rt, &req.params),
 
@@ -1549,25 +1547,51 @@ fn re_pause(
     rt: &tokio::runtime::Handle,
     params: &Value,
 ) -> Value {
+    use crate::engine::EngineRunState as S;
     let e_guard = rt.block_on(engine.lock());
-    if let Some(re) = e_guard.as_ref() {
-        // Pausing an idle engine would latch is_paused/deferred_pause with
-        // nothing to land on (bluesky-queueserver also rejects re_pause
-        // unless a plan is executing).
-        if re.state() == crate::engine::EngineRunState::Idle {
-            return err("re_pause: no plan is running");
-        }
-        let defer = params
-            .get("option")
-            .and_then(|v| v.as_str())
-            .map(|s| s == "deferred")
-            .unwrap_or(false);
-        re.pause(defer);
-        state.lock().unwrap().pause_pending = true;
-        json!({"success": true, "msg": ""})
-    } else {
-        err("no environment")
+    let Some(re) = e_guard.as_ref() else {
+        return err("no environment");
+    };
+    let defer = params
+        .get("option")
+        .and_then(|v| v.as_str())
+        .map(|s| s == "deferred")
+        .unwrap_or(false);
+    // Only a queue item's running plan can be paused, as bluesky-queueserver
+    // pauses only a `running` engine: a pause with nothing to land on would
+    // leave `pause_pending` set. The check holds the state lock, so the item's
+    // run cannot end between it and the flag: the run's end clears the flag
+    // after this, or this sees the engine idle.
+    let mut st = state.lock().unwrap();
+    match re.state() {
+        S::Running if st.state == Some(EState::ExecutingQueue) => {}
+        S::Running => return err("re_pause: the running plan is not a queue item"),
+        S::Paused => return err("re_pause: the plan is already paused"),
+        S::Aborting | S::Halting => return err("re_pause: the plan is being stopped"),
+        S::Idle => return err("re_pause: no plan is running"),
     }
+    re.pause(defer);
+    st.pause_pending = true;
+    json!({"success": true, "msg": ""})
+}
+
+/// Run `f` on the engine only while a plan runs on it, as bluesky-queueserver
+/// takes an abort, halt or stop only for a plan it is running.
+fn re_running(
+    engine: &Arc<Mutex<Option<Arc<RunEngine>>>>,
+    rt: &tokio::runtime::Handle,
+    method: &str,
+    f: impl FnOnce(&Arc<RunEngine>),
+) -> Value {
+    let e_guard = rt.block_on(engine.lock());
+    let Some(re) = e_guard.as_ref() else {
+        return err("no environment");
+    };
+    if re.state() == crate::engine::EngineRunState::Idle {
+        return err(format!("{method}: no plan is running"));
+    }
+    f(re);
+    json!({"success": true, "msg": ""})
 }
 
 fn re_with(

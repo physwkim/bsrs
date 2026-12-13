@@ -483,7 +483,6 @@ fn rep_loop(
 fn idle_out(state: &Arc<StdMutex<EngineState>>, disable_autostart: bool) {
     let mut s = state.lock().unwrap();
     s.state = Some(EState::Idle);
-    s.pause_pending = false;
     s.current_item = None;
     if disable_autostart {
         s.queue_autostart_enabled = false;
@@ -653,6 +652,9 @@ async fn run_plan_item(
         s.plans_run += 1;
         s.current_run_uid = run_uid.clone();
         s.current_item = None;
+        // A pause requested of this run ends with it: the engine resets its
+        // own pause flags when the next run starts.
+        s.pause_pending = false;
         if let Some(uid) = &run_uid {
             // Mark any prior entry for this uid as closed (shouldn't happen, but safe).
             for entry in s.re_runs.iter_mut() {
