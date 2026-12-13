@@ -160,6 +160,14 @@ pub fn try_start(bin: &str, example: &str, ca: u16, pva: u16) -> Option<Child> {
         .env("EPICS_PVAS_BEACON_ADDR_LIST", "127.0.0.1:1")
         .env("EPICS_PVAS_AUTO_BEACON_ADDR_LIST", "NO")
         .env("EPICS_CA_MAX_ARRAY_BYTES", MAX_ARRAY_BYTES)
+        // The IOC's own links must not search the LAN, where another IOC may
+        // serve the same names.
+        .env("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{ca}"))
+        .env("EPICS_CA_AUTO_ADDR_LIST", "NO")
+        .env("EPICS_PVA_ADDR_LIST", format!("127.0.0.1:{pva}"))
+        .env("EPICS_PVA_AUTO_ADDR_LIST", "NO")
+        .env_remove("EPICS_CA_NAME_SERVERS")
+        .env_remove("EPICS_PVA_NAME_SERVERS")
         .stdin(Stdio::piped())
         // One pipe, so a port warning is read before the marker it precedes.
         .stdout(writer.try_clone().expect("a pipe"))

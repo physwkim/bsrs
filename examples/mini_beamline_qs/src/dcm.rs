@@ -26,14 +26,27 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use bsrs::core::error::Result;
 use bsrs::core::msg::{DynLocation, LocatableObj, MovableObj, NamedObj, ReadableObj, StoppableObj};
 use bsrs::core::reading::ReadingValue;
-use bsrs::core::status::Status;
+use bsrs::core::status::{Status, StatusSetter, Watcher, WatcherUpdate};
 use bsrs::event_model::DataKey;
 use bsrs::host::ca_devices::{CaDetector, CaPositioner};
+
+/// A `CaPositioner` waits without limit, and in Manual mode neither the put
+/// nor `KohzuMoving` ever finishes.
+const MOVE_TIMEOUT: Duration = Duration::from_secs(30);
+
+struct Forward<'a>(&'a StatusSetter);
+
+impl Watcher for Forward<'_> {
+    fn watch(&mut self, update: &WatcherUpdate) {
+        self.0.update_watcher(update.clone());
+    }
+}
 
 /// Composite DCM: energy axis + theta readback.
 pub struct Dcm {
@@ -104,7 +117,27 @@ impl ReadableObj for Dcm {
 #[async_trait]
 impl MovableObj for Dcm {
     async fn set_dyn(&self, value: f64) -> Status {
-        self.energy.set_dyn(value).await
+        let inner = self.energy.set_dyn(value).await;
+        let (status, setter) = Status::with_timeout(Some(MOVE_TIMEOUT), Duration::ZERO);
+        let (mut outer, energy) = (status.clone(), self.energy.clone());
+        tokio::spawn(async move {
+            let mut forward = Forward(&setter);
+            let abandoned = tokio::select! {
+                biased;
+                _ = inner.observe_watcher(&mut forward) => false,
+                _ = &mut outer => true,
+            };
+            if abandoned {
+                // Timed out or cancelled: ends the done-PV poll.
+                let _ = energy.stop_dyn(false).await;
+            } else {
+                match inner.await {
+                    Ok(()) => setter.success(),
+                    Err(e) => setter.fail(e),
+                }
+            }
+        });
+        status
     }
     async fn stop_on_pause(&self, success: bool) -> Result<()> {
         self.energy.stop_dyn(success).await
@@ -132,7 +165,7 @@ impl Dcm {
     #[lua_method]
     #[allow(non_snake_case)]
     pub async fn move_energy_keV(&self, kev: f64) -> Result<(), String> {
-        let status = self.energy.set_dyn(kev).await;
+        let status = self.set_dyn(kev).await;
         status.await.map_err(|e| format!("{e:?}"))
     }
 
@@ -153,6 +186,9 @@ impl Dcm {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bsrs::backends::epics_ca::CaEnumBackend;
+    use bsrs::core::status::StatusError;
+    use bsrs::protocols_async::SignalBackend;
 
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs BSRS_EPICS_RS; see crates/bsrs/tests/example_ioc"]
@@ -169,5 +205,29 @@ mod tests {
         .unwrap();
         assert_eq!(dcm.hint_fields(), Some(vec!["dcm_energy".to_string()]));
         assert!(dcm.describe_dyn().await.unwrap().contains_key("dcm_energy"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs BSRS_EPICS_RS; see crates/bsrs/tests/example_ioc"]
+    async fn a_move_in_manual_mode_times_out() {
+        crate::example_ioc::boot("mini-ioc", "mini-beamline");
+        // Autosave may restore Auto.
+        let mode = CaEnumBackend::new("mini:KohzuModeBO");
+        mode.connect(Duration::from_secs(5)).await.unwrap();
+        mode.put(Some("Manual".to_string())).await.unwrap();
+        let dcm = Dcm::connect(
+            "dcm",
+            "mini:BraggEAO",
+            "mini:BraggERdbkAO",
+            "mini:KohzuMoving",
+            "mini:BraggThetaRdbkAO",
+        )
+        .await
+        .unwrap();
+        let status = dcm.set_dyn(8.0).await;
+        let end = tokio::time::timeout(MOVE_TIMEOUT * 2, status)
+            .await
+            .expect("the move has a deadline");
+        assert!(matches!(end, Err(StatusError::Timeout(_))), "{end:?}");
     }
 }
