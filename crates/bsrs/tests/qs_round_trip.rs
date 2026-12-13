@@ -3314,3 +3314,83 @@ fn request_pub_is_off_by_default() {
         .expect("server build");
     assert_eq!(server.request_endpoint(), None);
 }
+
+/// A server whose documents go to a known port, and a subscriber to them
+/// that has joined (PUB drops what it sends before the subscription lands).
+fn spawn_server_with_documents(reg: Registry) -> (ServerShutdown, Socket) {
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let documents = format!("tcp://127.0.0.1:{port}");
+    let server = Server::builder()
+        .control_address("tcp://127.0.0.1:*")
+        .document_address(documents.as_str())
+        .registry(reg)
+        .build()
+        .expect("server build");
+    let shutdown = server.shutdown_handle();
+    tokio::spawn(async move {
+        let _ = server.run_async().await;
+    });
+    let sub = omq::Context::new().blocking_socket(SocketType::Sub, Options::default());
+    sub.subscribe(&b""[..]).unwrap();
+    sub.connect(documents.as_str()).unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    (shutdown, sub)
+}
+
+/// The documents published until the stop, as (name, body).
+fn documents_to_stop(sub: &Socket) -> Vec<(String, Value)> {
+    let mut docs = Vec::new();
+    loop {
+        let msg = sub.recv_timeout(RPC_TIMEOUT).expect("a document");
+        let msg = msg.part_slice(0).unwrap();
+        let mut parts = msg.splitn(3, |&b| b == b' ');
+        let (_, name, body) = (parts.next(), parts.next().unwrap(), parts.next().unwrap());
+        let name = std::str::from_utf8(name).unwrap().to_owned();
+        let body: Value = rmp_serde::from_slice(body).unwrap();
+        let stop = name == "stop";
+        docs.push((name, body));
+        if stop {
+            return docs;
+        }
+    }
+}
+
+/// bluesky-queueserver carries a queue item's `meta` into the run: the
+/// item as `queue_item_add` takes it keeps it, and its keys land in the
+/// RunStart and stay on the history item.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_items_meta_from_queue_item_add_lands_in_its_runstart() {
+    let mut reg = Registry::new();
+    reg.register_readable("det1", SoftDetector::new("det1") as Arc<dyn ReadableObj>);
+    reg.register_plan_count("count");
+    let (shutdown, sub) = spawn_server_with_documents(reg);
+    let req = req_socket(shutdown.control_endpoint());
+    assert_eq!(rpc(&req, "environment_open", json!({}))["success"], true);
+    let meta = json!({ "gate_token": "tok-1", "gate_req": "R-7" });
+    let r = rpc(
+        &req,
+        "queue_item_add",
+        json!({"item": {"name": "count", "args": ["det1", 1], "meta": meta}}),
+    );
+    assert_eq!(r["success"], true, "{r}");
+    assert_eq!(r["item"]["meta"], meta);
+    assert_eq!(rpc(&req, "queue_start", json!({}))["success"], true);
+    let docs = documents_to_stop(&sub);
+    let start = &docs.iter().find(|(n, _)| n == "start").expect("a start").1;
+    assert_eq!(start["gate_token"], "tok-1");
+    assert_eq!(start["gate_req"], "R-7");
+    let mut history = Value::Null;
+    for _ in 0..50 {
+        history = rpc(&req, "history_get", json!({}));
+        if history["items"].as_array().is_some_and(|i| !i.is_empty()) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(history["items"][0]["meta"], meta);
+    shutdown.shutdown();
+}

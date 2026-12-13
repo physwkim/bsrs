@@ -43,8 +43,8 @@ pub struct QueuedItem {
 impl QueuedItem {
     /// Build a plan item from the submitted item, allocating a fresh UID.
     ///
-    /// Takes the whole submitted item and lifts `args` / `kwargs` out of it,
-    /// so the one place that reads a request's argument shape is here.
+    /// Takes the whole submitted item and lifts `args` / `kwargs` / `meta`
+    /// out of it, so the one place that reads a request's item is here.
     pub fn plan(name: impl Into<String>, item: Value) -> Self {
         Self {
             item_uid: Uuid::new_v4().to_string(),
@@ -52,7 +52,7 @@ impl QueuedItem {
             name: name.into(),
             args: item.get("args").cloned().unwrap_or_else(|| json!([])),
             kwargs: item.get("kwargs").cloned().unwrap_or_else(|| json!({})),
-            meta: Value::Null,
+            meta: item.get("meta").cloned().unwrap_or(Value::Null),
             user: None,
             user_group: None,
             result: None,
