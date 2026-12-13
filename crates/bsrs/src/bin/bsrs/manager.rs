@@ -15,13 +15,13 @@ use bsrs::host::manager_lua::ManagerLuaState;
 #[derive(Args, Debug)]
 pub struct ManagerArgs {
     /// Control REP socket address. Plans and engine commands flow here.
-    #[arg(long, default_value = "tcp://*:60615")]
+    #[arg(long, default_value = "tcp://127.0.0.1:60615")]
     control: String,
 
     /// Document PUB socket address. Bluesky `RemoteDispatcher` connects
     /// here to receive `RunStart` / `EventDescriptor` / `Event` /
     /// `RunStop` documents.
-    #[arg(long, default_value = "tcp://*:60625")]
+    #[arg(long, default_value = "tcp://127.0.0.1:60625")]
     documents: String,
 
     /// Register `n` `SoftDetector` instances named `det1`, `det2`, …

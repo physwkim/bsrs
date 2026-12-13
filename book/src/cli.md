@@ -19,8 +19,8 @@ Commands:
 
 ```sh
 bsrs qs-manager \
-    --control   tcp://*:60615  \
-    --documents tcp://*:60625  \
+    --control   tcp://127.0.0.1:60615  \
+    --documents tcp://127.0.0.1:60625  \
     --metrics   127.0.0.1:9090 \
     --soft-detectors 2 --soft-motors 2
 ```

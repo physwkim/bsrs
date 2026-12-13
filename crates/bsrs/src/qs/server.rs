@@ -65,8 +65,10 @@ pub struct ServerBuilder {
 impl Default for ServerBuilder {
     fn default() -> Self {
         Self {
-            control_address: "tcp://*:60615".into(),
-            document_address: Some("tcp://*:60625".into()),
+            // Loopback, unlike the reference's `tcp://*` (comms.py:21): the
+            // control socket executes plans, so network exposure is opt-in.
+            control_address: "tcp://127.0.0.1:60615".into(),
+            document_address: Some("tcp://127.0.0.1:60625".into()),
             registry: None,
             metrics_address: None,
             permissions_path: None,

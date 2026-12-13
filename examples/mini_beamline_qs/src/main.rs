@@ -61,11 +61,11 @@ use tokio::sync::Mutex as TMutex;
 #[command(name = "mini-beamline-qs", version, about, long_about = None)]
 struct Args {
     /// Control REP socket address.
-    #[arg(long, default_value = "tcp://*:60615")]
+    #[arg(long, default_value = "tcp://127.0.0.1:60615")]
     control: String,
 
     /// Document PUB socket address.
-    #[arg(long, default_value = "tcp://*:60625")]
+    #[arg(long, default_value = "tcp://127.0.0.1:60625")]
     documents: String,
 
     /// Optional checkpoint JSONL file. Defaults to

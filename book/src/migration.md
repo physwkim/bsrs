@@ -35,7 +35,7 @@ the worker for `bsrs qs-manager`:
 start-re-manager --kafka-server localhost:9092 ...
 
 # After
-bsrs qs-manager --control tcp://*:60615 --documents tcp://*:60625
+bsrs qs-manager --control tcp://127.0.0.1:60615 --documents tcp://127.0.0.1:60625
 ```
 
 The QS manager (and your existing 0MQ JSON-RPC clients, web UI,

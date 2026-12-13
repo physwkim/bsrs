@@ -6,8 +6,8 @@
 //!
 //! This is a **standalone replacement for the queueserver manager+worker pair**
 //! when you want a pure-Rust orchestration stack. Operations clients (qserver
-//! CLI, web UI) connect at the same `tcp://*:60615` endpoint and speak the
-//! same protocol.
+//! CLI, web UI) connect at the same port 60615 and speak the same protocol.
+//! The default bind is loopback only; pass a wildcard address to expose it.
 //!
 //! ## What's implemented (39 / 50 methods)
 //!
@@ -74,8 +74,8 @@
 //! reg.register_plan_count("count");
 //!
 //! let server = Server::builder()
-//!     .control_address("tcp://*:60615")
-//!     .document_address("tcp://*:60625")
+//!     .control_address("tcp://127.0.0.1:60615")
+//!     .document_address("tcp://127.0.0.1:60625")
 //!     .registry(reg)
 //!     .build()?;
 //! server.run_async().await?;

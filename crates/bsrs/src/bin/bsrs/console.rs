@@ -56,13 +56,13 @@ use tokio::sync::Mutex as TMutex;
 #[derive(Args, Debug)]
 pub struct ConsoleArgs {
     /// Control REP socket address (bluesky-queueserver control port).
-    #[arg(long, default_value = "tcp://*:60615")]
+    #[arg(long, default_value = "tcp://127.0.0.1:60615")]
     control: String,
 
     /// Document PUB socket address. A bluesky `RemoteDispatcher` connects here
     /// to receive documents from plans run at the local prompt *or* from the
     /// queue. Owned by the pre-opened engine (the server does not bind it).
-    #[arg(long, default_value = "tcp://*:60625")]
+    #[arg(long, default_value = "tcp://127.0.0.1:60625")]
     documents: String,
 
     /// Register `n` `SoftDetector`s named `det1`, `det2`, … (0 to skip).
