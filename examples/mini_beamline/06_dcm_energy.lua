@@ -10,11 +10,11 @@
 --   1. the energy axis is a ca_positioner on the `mini:KohzuMoving`
 --      busy flag (done_value 0 = "Done"), and
 --   2. the sequencer only executes moves in Auto mode, so the
---      script switches `mini:KohzuModeBO` to Auto (1) first.
+--      script switches `mini:KohzuModeBO` to Auto first.
 
 -- Put the Kohzu sequencer in Auto mode (idempotent; bo record).
-local mode = ca_motor("kohzu_mode", "mini:KohzuModeBO", "mini:KohzuModeBO")
-mode:move_to(1.0)
+local mode = ca_signal("kohzu_mode", "mini:KohzuModeBO")
+mode:set("Auto"):wait()
 
 local energy = ca_positioner("dcm_energy", "mini:BraggEAO", "mini:BraggERdbkAO",
                              "mini:KohzuMoving", 0)

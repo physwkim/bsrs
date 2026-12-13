@@ -30,8 +30,11 @@
 //! a spawned task. A future contributor who routes any of those
 //! through `tokio::spawn` would break that assumption.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
+#[cfg(feature = "ca")]
+use crate::backends::epics_ca::CaEnumBackend;
 use crate::backends::soft::{SoftDetector, SoftMotor};
 use crate::core::msg::{
     CollectableObj, ConfigurableObj, ConfigureArgs, FlyableObj, LocatableObj, MonitorableObj,
@@ -39,7 +42,12 @@ use crate::core::msg::{
     SubscribeCallback, TriggerableObj,
 };
 use crate::core::plan::{plan_box, Plan};
+use crate::core::reading::ReadingValue;
+#[cfg(feature = "ca")]
+use crate::devices::SignalRW;
 use crate::engine::{DocumentSink, RunEngine};
+#[cfg(feature = "ca")]
+use crate::host::motor_move::pv_signal;
 use mlua::{Lua, ThreadStatus, UserData, UserDataMethods, Value as LuaValue, Variadic};
 use tokio::sync::Mutex as TMutex;
 
@@ -117,6 +125,49 @@ fn lua_methods_fallback(
         json_to_lua_value(lua, &r)
     })?;
     Ok(LuaValue::Function(f))
+}
+
+/// What `det:read()` returns: `{key = {value=, timestamp=, ...}, ...}`.
+fn readings_to_lua(lua: &Lua, data: HashMap<String, ReadingValue>) -> mlua::Result<mlua::Table> {
+    let t = lua.create_table()?;
+    for (k, v) in data {
+        let inner = lua.create_table()?;
+        inner.set("value", json_to_lua(lua, &v.value))?;
+        inner.set("timestamp", v.timestamp)?;
+        if let Some(s) = v.alarm_severity {
+            inner.set("alarm_severity", s as i64)?;
+        }
+        if let Some(m) = v.message {
+            inner.set("message", m)?;
+        }
+        t.set(k, inner)?;
+    }
+    Ok(t)
+}
+
+/// `ca_signal(name, pv)`: an enum or string record, which the `f64` devices
+/// cannot open.
+#[cfg(feature = "ca")]
+struct LuaCaSignal {
+    name: String,
+    signal: SignalRW<String, CaEnumBackend>,
+}
+
+#[cfg(feature = "ca")]
+impl UserData for LuaCaSignal {
+    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        methods.add_method("set", |_, this, v: String| {
+            let label = format!("set({}={v})", this.name);
+            let status = crate::core::runtime::bsrs_runtime().block_on(this.signal.put(v));
+            Ok(LuaStatus::new(status, label))
+        });
+        methods.add_method("read", |lua, this, ()| {
+            let data = crate::core::runtime::bsrs_runtime()
+                .block_on(this.signal.read_cached(Some(false)))
+                .map_err(|e| mlua::Error::RuntimeError(format!("read: {e}")))?;
+            readings_to_lua(lua, data)
+        });
+    }
 }
 
 impl UserData for LuaDevice {
@@ -262,20 +313,7 @@ impl UserData for LuaDevice {
             let data = crate::core::runtime::bsrs_runtime()
                 .block_on(r.read_dyn())
                 .map_err(|e| mlua::Error::RuntimeError(format!("read: {e}")))?;
-            let t = lua.create_table()?;
-            for (k, v) in data {
-                let inner = lua.create_table()?;
-                inner.set("value", json_to_lua(lua, &v.value))?;
-                inner.set("timestamp", v.timestamp)?;
-                if let Some(s) = v.alarm_severity {
-                    inner.set("alarm_severity", s as i64)?;
-                }
-                if let Some(m) = v.message {
-                    inner.set("message", m)?;
-                }
-                t.set(k, inner)?;
-            }
-            Ok(t)
+            readings_to_lua(lua, data)
         });
         // det:describe()    ->  {field={source=, dtype=, ...}, ...}
         methods.add_method("describe", |lua, dev, ()| {
@@ -1317,6 +1355,16 @@ pub fn build_lua(re: Arc<RunEngine>) -> mlua::Result<Lua> {
                 },
             )?;
         lua.globals().set("ca_positioner", f)?;
+
+        let f = lua.create_function(|_, (name, pv): (String, String)| {
+            let signal: SignalRW<String, CaEnumBackend> =
+                pv_signal(CaEnumBackend::new(&pv), &pv, name.clone());
+            crate::core::runtime::bsrs_runtime()
+                .block_on(signal.connect(std::time::Duration::from_secs(5)))
+                .map_err(|e| mlua::Error::RuntimeError(format!("ca_signal: connect: {e}")))?;
+            Ok(LuaCaSignal { name, signal })
+        })?;
+        lua.globals().set("ca_signal", f)?;
 
         let f = lua.create_function(|_, (name, value_pv): (String, String)| {
             let d = CaDetector::connect_blocking(&name, &value_pv)
