@@ -65,6 +65,12 @@ pub struct ConsoleArgs {
     #[arg(long, default_value = "tcp://127.0.0.1:60625")]
     documents: String,
 
+    /// Optional request PUB address. Every request the permission check
+    /// admits is published there (topic `QS_Request`; method, params
+    /// without credentials, api_key fingerprint, group, outcome).
+    #[arg(long)]
+    requests: Option<String>,
+
     /// Register `n` `SoftDetector`s named `det1`, `det2`, … (0 to skip).
     #[arg(long, default_value_t = 1)]
     soft_detectors: usize,
@@ -161,6 +167,9 @@ pub fn run(args: ConsoleArgs) -> i32 {
     if let Some(path) = &args.permissions {
         sb = sb.permissions_path(path.clone());
     }
+    if let Some(addr) = &args.requests {
+        sb = sb.request_address(addr);
+    }
     let server = match sb.build() {
         Ok(s) => s,
         Err(e) => {
@@ -174,6 +183,7 @@ pub fn run(args: ConsoleArgs) -> i32 {
     server.state_arc().lock().unwrap().state = Some(EState::Idle);
 
     let control_endpoint = server.control_endpoint().to_string();
+    let request_endpoint = server.request_endpoint().map(str::to_string);
     let shutdown = server.shutdown_handle();
     // Run the server concurrently on the bsrs runtime; the REPL owns the main
     // thread. `RunEngine`'s single-plan guard keeps the two faces from
@@ -188,6 +198,9 @@ pub fn run(args: ConsoleArgs) -> i32 {
         "bsrs console: qs server listening\n  control:   {control_endpoint}\n  documents: {}",
         args.documents
     );
+    if let Some(addr) = request_endpoint {
+        eprintln!("  requests:  {addr}");
+    }
 
     // 5. Local Lua state on the SAME engine + registry devices. Built on the
     //    main thread (mlua is !Send); independent from the remote lua_eval state.

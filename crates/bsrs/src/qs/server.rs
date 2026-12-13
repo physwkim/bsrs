@@ -16,6 +16,7 @@ use crate::qs::lua_eval::LuaEvaluator;
 use crate::qs::permissions::Permissions;
 use crate::qs::queue::PlanQueue;
 use crate::qs::registry::Registry;
+use crate::qs::request_pub::RequestPublisher;
 use crate::qs::state::{EState, EngineState};
 use crate::qs::task_slot::{QueueTaskSlot, SlotClaim};
 use crate::qs::tasks::TaskTracker;
@@ -60,6 +61,8 @@ pub struct ServerBuilder {
     /// is disabled (plaintext). Mirrors the reference's config mechanism
     /// (comms.py / manager.py).
     curve_private_key: Option<String>,
+    /// Optional request PUB address; unset binds nothing.
+    request_address: Option<String>,
 }
 
 impl Default for ServerBuilder {
@@ -77,6 +80,7 @@ impl Default for ServerBuilder {
             checkpoint_hook: None,
             environment_hook: None,
             curve_private_key: None,
+            request_address: None,
         }
     }
 }
@@ -167,6 +171,14 @@ impl ServerBuilder {
         self.curve_private_key = Some(key.into());
         self
     }
+    /// Publish every request the RBAC gate admits on a PUB socket bound to
+    /// `addr` (topic [`REQUEST_TOPIC`](crate::qs::REQUEST_TOPIC), JSON body
+    /// with method, params minus credentials, api_key fingerprint, group
+    /// and outcome). Without this no such socket is bound.
+    pub fn request_address(mut self, addr: impl Into<String>) -> Self {
+        self.request_address = Some(addr.into());
+        self
+    }
     /// Commit. Binds the REP / PUB sockets but does not yet start serving.
     pub fn build(self) -> Result<Server> {
         let registry = self
@@ -187,6 +199,12 @@ impl ServerBuilder {
                 Ok(Arc::new(ZmqDocumentSink::bind(a)?) as Arc<dyn DocumentSink>)
             })
             .transpose()?;
+        let request_pub = self
+            .request_address
+            .as_deref()
+            .map(RequestPublisher::bind)
+            .transpose()?
+            .map(Arc::new);
         // Count documents on the broadcast path
         // (`bsrs_qs_documents_total{name=...}`): wrap the sink once here,
         // the single place it is constructed.
@@ -237,6 +255,7 @@ impl ServerBuilder {
             task_tracker: Arc::new(TaskTracker::new()),
             checkpoint_hook: self.checkpoint_hook,
             environment_hook: self.environment_hook,
+            request_pub,
         })
     }
 }
@@ -259,6 +278,7 @@ pub struct Server {
     task_tracker: Arc<TaskTracker>,
     checkpoint_hook: Option<CheckpointHook>,
     environment_hook: Option<Arc<dyn EnvironmentHook>>,
+    request_pub: Option<Arc<RequestPublisher>>,
 }
 
 impl Server {
@@ -287,6 +307,7 @@ impl Server {
         let task_tracker = self.task_tracker.clone();
         let checkpoint_hook = self.checkpoint_hook.clone();
         let environment_hook = self.environment_hook.clone();
+        let request_pub = self.request_pub.clone();
         let rt = tokio::runtime::Handle::current();
 
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
@@ -307,6 +328,7 @@ impl Server {
                     task_tracker,
                     checkpoint_hook,
                     environment_hook,
+                    request_pub,
                 );
                 let _ = done_tx.send(result);
             })
@@ -338,6 +360,12 @@ impl Server {
     /// address.
     pub fn control_endpoint(&self) -> &str {
         self.socket.endpoint()
+    }
+
+    /// The resolved request PUB endpoint, if
+    /// [`ServerBuilder::request_address`] was set.
+    pub fn request_endpoint(&self) -> Option<&str> {
+        self.request_pub.as_deref().map(RequestPublisher::endpoint)
     }
 
     /// Get a `ServerShutdown` handle. Calling it signals the REP loop to
@@ -389,6 +417,7 @@ fn rep_loop(
     task_tracker: Arc<TaskTracker>,
     checkpoint_hook: Option<CheckpointHook>,
     environment_hook: Option<Arc<dyn EnvironmentHook>>,
+    request_pub: Option<Arc<RequestPublisher>>,
 ) -> Result<()> {
     let stop_requested = Arc::new(AtomicBool::new(false));
     while !socket.is_shutdown() {
@@ -427,6 +456,7 @@ fn rep_loop(
             checkpoint_hook.clone(),
             environment_hook.clone(),
             stop_requested.clone(),
+            request_pub.as_deref(),
         );
         if let Err(e) = socket.send(&resp, encoding) {
             tracing::warn!(target: "bsrs-qs", "rep_loop: send error: {e}");

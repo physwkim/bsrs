@@ -22,6 +22,7 @@ use crate::qs::methods::{err, QsRequest};
 use crate::qs::permissions::Permissions;
 use crate::qs::queue::{PlanQueue, QueuedItem};
 use crate::qs::registry::Registry;
+use crate::qs::request_pub::RequestPublisher;
 use crate::qs::state::{EState, EngineState};
 use crate::qs::task_slot::QueueTaskSlot;
 use crate::qs::tasks::TaskTracker;
@@ -29,6 +30,8 @@ use crate::qs::tasks::TaskTracker;
 /// Top-level dispatch entry. Returns a flat bluesky-queueserver response dict.
 /// When `manager_stop` is called, `stop_requested` is set to `true`; the
 /// caller (rep_loop) must check this after sending the response and exit.
+/// Every request the RBAC gate admits is published with its response on
+/// `request_pub`; a denied request is not.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn dispatch(
     rt: &tokio::runtime::Handle,
@@ -45,19 +48,61 @@ pub(crate) fn dispatch(
     checkpoint_hook: Option<CheckpointHook>,
     environment_hook: Option<Arc<dyn EnvironmentHook>>,
     stop_requested: Arc<AtomicBool>,
+    request_pub: Option<&RequestPublisher>,
 ) -> Value {
-    let m = req.method.as_str();
-
     #[cfg(feature = "metrics")]
-    crate::qs::metrics::rpc_call(m);
+    crate::qs::metrics::rpc_call(&req.method);
 
     // RBAC gate: classify the method and check the caller's group.
     let group = permissions.resolve_group(&req.params);
-    if let Err(reason) = permissions.check(m, &req.params, &group) {
+    if let Err(reason) = permissions.check(&req.method, &req.params, &group) {
         #[cfg(feature = "metrics")]
-        crate::qs::metrics::rpc_error(m);
+        crate::qs::metrics::rpc_error(&req.method);
         return err(reason);
     }
+    let resp = dispatch_admitted(
+        rt,
+        req,
+        registry,
+        queue,
+        state,
+        engine,
+        document_sink,
+        queue_task,
+        permissions,
+        lua_evaluator,
+        task_tracker,
+        checkpoint_hook,
+        environment_hook,
+        stop_requested,
+        &group,
+    );
+    if let Some(p) = request_pub {
+        p.publish(req, &group, &resp);
+    }
+    resp
+}
+
+/// The method table, for a request the RBAC gate admitted as `group`.
+#[allow(clippy::too_many_arguments)]
+fn dispatch_admitted(
+    rt: &tokio::runtime::Handle,
+    req: &QsRequest,
+    registry: Arc<Registry>,
+    queue: Arc<StdMutex<PlanQueue>>,
+    state: Arc<StdMutex<EngineState>>,
+    engine: Arc<Mutex<Option<Arc<RunEngine>>>>,
+    document_sink: Option<Arc<dyn DocumentSink>>,
+    queue_task: Arc<QueueTaskSlot>,
+    permissions: Arc<Permissions>,
+    lua_evaluator: Option<Arc<dyn LuaEvaluator>>,
+    task_tracker: Arc<TaskTracker>,
+    checkpoint_hook: Option<CheckpointHook>,
+    environment_hook: Option<Arc<dyn EnvironmentHook>>,
+    stop_requested: Arc<AtomicBool>,
+    group: &str,
+) -> Value {
+    let m = req.method.as_str();
 
     // Lock check: any method that mutates queue / environment is gated
     // by lock state (mirrors bluesky's lock semantics).
@@ -91,7 +136,7 @@ pub(crate) fn dispatch(
         "plans_allowed" => {
             let all_names = registry.plan_names();
             let allowed: Vec<String> = permissions
-                .filter_plans_for_group(&group, &all_names)
+                .filter_plans_for_group(group, &all_names)
                 .into_iter()
                 .cloned()
                 .collect();
@@ -112,7 +157,7 @@ pub(crate) fn dispatch(
         "devices_allowed" => {
             let all_names = registry.device_names();
             let allowed: Vec<String> = permissions
-                .filter_devices_for_group(&group, &all_names)
+                .filter_devices_for_group(group, &all_names)
                 .into_iter()
                 .cloned()
                 .collect();
@@ -299,7 +344,7 @@ pub(crate) fn dispatch(
                 .unwrap_or("");
             // Per-task RBAC: if the originating method was Admin
             // class, only admin callers may poll the result.
-            if let Err(reason) = check_task_access(uid, &group, &task_tracker, &permissions) {
+            if let Err(reason) = check_task_access(uid, group, &task_tracker, &permissions) {
                 return err(reason);
             }
             let status = task_tracker.status(uid).unwrap_or("completed");
@@ -316,7 +361,7 @@ pub(crate) fn dispatch(
                 .get("task_uid")
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            if let Err(reason) = check_task_access(uid, &group, &task_tracker, &permissions) {
+            if let Err(reason) = check_task_access(uid, group, &task_tracker, &permissions) {
                 return err(reason);
             }
             let status = task_tracker.status(uid).unwrap_or("completed");

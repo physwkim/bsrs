@@ -793,6 +793,7 @@ dependencies = [
  "rustyline 14.0.0",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
  "tempfile",
  "thiserror 2.0.21",
  "tiled-rs",
@@ -1865,7 +1866,7 @@ dependencies = [
  "serde_json",
  "sha1 0.10.6",
  "sha1 0.11.0",
- "sha2 0.11.0",
+ "sha2 0.11.3",
  "socket2 0.5.10",
  "spki 0.8.0",
  "thiserror 2.0.21",
@@ -4026,7 +4027,7 @@ dependencies = [
  "der 0.8.2",
  "pbkdf2 0.13.0",
  "scrypt",
- "sha2 0.11.0",
+ "sha2 0.11.3",
  "spki 0.8.0",
 ]
 
@@ -4925,7 +4926,7 @@ dependencies = [
  "cfg-if",
  "pbkdf2 0.13.0",
  "salsa20",
- "sha2 0.11.0",
+ "sha2 0.11.3",
 ]
 
 [[package]]
@@ -5102,9 +5103,9 @@ dependencies = [
 
 [[package]]
 name = "sha2"
-version = "0.11.0"
+version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "446ba717509524cb3f22f17ecc096f10f4822d76ab5c0b9822c5f9c284e825f4"
+checksum = "820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.0",

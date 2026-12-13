@@ -24,6 +24,12 @@ pub struct ManagerArgs {
     #[arg(long, default_value = "tcp://127.0.0.1:60625")]
     documents: String,
 
+    /// Optional request PUB address. Every request the permission check
+    /// admits is published there (topic `QS_Request`; method, params
+    /// without credentials, api_key fingerprint, group, outcome).
+    #[arg(long)]
+    requests: Option<String>,
+
     /// Register `n` `SoftDetector` instances named `det1`, `det2`, …
     /// Useful for trying out the queueserver workflow without bringing
     /// a real registry. Set to 0 to register none.
@@ -218,6 +224,9 @@ pub async fn run(args: ManagerArgs) -> i32 {
     if let Some(path) = &args.permissions {
         sb = sb.permissions_path(path.clone());
     }
+    if let Some(addr) = &args.requests {
+        sb = sb.request_address(addr);
+    }
     let server = match sb.build() {
         Ok(s) => s,
         Err(e) => {
@@ -237,6 +246,9 @@ pub async fn run(args: ManagerArgs) -> i32 {
         "bsrs qs-manager listening:\n  control:   {}\n  documents: {}",
         args.control, args.documents
     );
+    if let Some(addr) = server.request_endpoint() {
+        println!("  requests:  {addr}");
+    }
     match server.run_async().await {
         Ok(()) => 0,
         Err(e) => {

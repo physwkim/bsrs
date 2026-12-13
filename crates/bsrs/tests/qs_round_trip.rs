@@ -2957,3 +2957,139 @@ async fn a_failed_item_leaves_the_queue_standing_when_the_worker_frees() {
     shutdown.shutdown();
     tokio::time::sleep(Duration::from_millis(300)).await;
 }
+
+/// Next `QS_Request` message on `sub`, or `None` after 200 ms.
+fn next_request(sub: &Socket) -> Option<Value> {
+    let msg = sub.recv_timeout(Duration::from_millis(200)).ok()?;
+    assert_eq!(msg.len(), 2, "request message is [topic, json]");
+    assert_eq!(
+        msg.part_slice(0).unwrap(),
+        bsrs::qs::REQUEST_TOPIC.as_bytes()
+    );
+    Some(serde_json::from_slice(msg.part_slice(1).unwrap()).unwrap())
+}
+
+// The request stream carries exactly the requests the RBAC gate admitted,
+// each with its outcome, and never a credential. Boundaries: admitted+ok,
+// admitted+failed (lock), denied (absent from the stream), with/without key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn request_pub_publishes_admitted_requests_without_credentials() {
+    let toml = r#"
+        default_group = "viewer"
+        [user_groups.viewer]
+        read_only = true
+        [user_groups.staff]
+        allowed_plans = [".*"]
+        allowed_devices = [".*"]
+        [api_keys]
+        "staff-key" = "staff"
+        "other-key" = "staff"
+    "#;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("permissions.toml");
+    std::fs::write(&path, toml).unwrap();
+
+    let mut reg = Registry::new();
+    reg.register_plan_count("count");
+    let server = Server::builder()
+        .control_address("tcp://127.0.0.1:*")
+        .document_address("tcp://127.0.0.1:*")
+        .request_address("tcp://127.0.0.1:*")
+        .registry(reg)
+        .permissions_path(path)
+        .build()
+        .expect("server build");
+    let request_endpoint = server.request_endpoint().expect("bound").to_string();
+    let shutdown = server.shutdown_handle();
+    tokio::spawn(async move {
+        let _ = server.run_async().await;
+    });
+    let req = req_socket(shutdown.control_endpoint());
+
+    let sub = omq::Context::new().blocking_socket(SocketType::Sub, Options::default());
+    sub.subscribe(bsrs::qs::REQUEST_TOPIC.as_bytes()).unwrap();
+    sub.connect(request_endpoint.as_str()).unwrap();
+    // PUB drops messages until the subscription lands: ping until one
+    // arrives, then drain the rest.
+    let mut joined = false;
+    for _ in 0..25 {
+        rpc(&req, "ping", json!({}));
+        if next_request(&sub).is_some() {
+            joined = true;
+            break;
+        }
+    }
+    assert!(joined, "subscriber never received a request message");
+    while next_request(&sub).is_some() {}
+
+    // Admitted, with a key: published without the key, fingerprinted.
+    let r = rpc(&req, "status", json!({"api_key": "staff-key"}));
+    assert_eq!(r["success"], true);
+    let m = next_request(&sub).expect("status published");
+    assert_eq!(m["method"], "status");
+    assert_eq!(m["params"], json!({}));
+    assert_eq!(m["user_group"], "staff");
+    assert_eq!(m["outcome"], json!({"success": true, "msg": ""}));
+    let id = m["api_key_id"].as_str().expect("api_key_id").to_string();
+    assert!(
+        id.len() == "sha256:".len() + 16 && id.starts_with("sha256:"),
+        "{id}"
+    );
+    assert!(m["time"].as_f64().unwrap() > 0.0);
+    assert!(!m.to_string().contains("staff-key"), "{m}");
+
+    // Same key, same id; another key, another id.
+    rpc(&req, "ping", json!({"api_key": "staff-key"}));
+    assert_eq!(next_request(&sub).unwrap()["api_key_id"], json!(id));
+    rpc(&req, "ping", json!({"api_key": "other-key"}));
+    assert_ne!(next_request(&sub).unwrap()["api_key_id"], json!(id));
+
+    // Denied: the viewer may not add. The next message is the ping after
+    // it, so the denied request was never published.
+    let r = rpc(&req, "queue_item_add", json!({"item": {"name": "count"}}));
+    assert_eq!(r["success"], false, "viewer add must be denied: {r}");
+    rpc(&req, "ping", json!({}));
+    let m = next_request(&sub).expect("ping after denial");
+    assert_eq!(m["method"], "ping");
+    assert_eq!(m["api_key_id"], Value::Null);
+    assert_eq!(m["user_group"], "viewer");
+
+    // lock_key is a credential too.
+    let r = rpc(
+        &req,
+        "lock",
+        json!({"api_key": "staff-key", "lock_key": "lk-secret", "queue": true}),
+    );
+    assert_eq!(r["success"], true, "{r}");
+    let m = next_request(&sub).expect("lock published");
+    assert_eq!(m["method"], "lock");
+    assert_eq!(m["params"], json!({"queue": true}));
+    assert!(!m.to_string().contains("lk-secret"), "{m}");
+
+    // Admitted by RBAC, refused by the lock: published with the failure.
+    let r = rpc(
+        &req,
+        "queue_item_add",
+        json!({"api_key": "staff-key", "item": {"name": "count"}}),
+    );
+    assert_eq!(r["success"], false, "{r}");
+    let m = next_request(&sub).expect("locked add published");
+    assert_eq!(m["method"], "queue_item_add");
+    assert_eq!(m["params"], json!({"item": {"name": "count"}}));
+    assert_eq!(m["outcome"]["success"], false);
+    assert_eq!(m["outcome"]["msg"], r["msg"]);
+
+    shutdown.shutdown();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+}
+
+#[test]
+fn request_pub_is_off_by_default() {
+    let server = Server::builder()
+        .control_address("tcp://127.0.0.1:*")
+        .document_address("tcp://127.0.0.1:*")
+        .registry(Registry::new())
+        .build()
+        .expect("server build");
+    assert_eq!(server.request_endpoint(), None);
+}

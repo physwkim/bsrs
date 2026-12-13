@@ -17,6 +17,8 @@
 //! - Plan / device registry — Rust-native, no Python.
 //! - Document broadcast via bsrs-callbacks `ZmqDocumentSink` (separate
 //!   PUB socket).
+//! - Opt-in request stream ([`ServerBuilder::request_address`]): every
+//!   request the RBAC gate admits, credentials removed, with its outcome.
 //! - All queue ops: add / add_batch / update / get / remove /
 //!   remove_batch / move / move_batch / execute / clear /
 //!   start / stop / stop_cancel / autostart / mode_set
@@ -95,6 +97,7 @@ mod metrics;
 pub mod permissions;
 mod queue;
 mod registry;
+mod request_pub;
 mod server;
 mod state;
 mod task_slot;
@@ -108,6 +111,7 @@ pub use methods::QsRequest;
 pub use permissions::{MethodClass, Permissions};
 pub use queue::{PlanQueue, QueuedItem};
 pub use registry::{LuaExposedEntry, ParamKind, ParamSpec, PlanFactory, PlanMeta, Registry};
+pub use request_pub::REQUEST_TOPIC;
 pub use server::{Server, ServerBuilder, ServerShutdown};
 pub use state::{EState, EngineState, LockInfo};
 pub use tasks::{EvalResult, TaskTracker};
