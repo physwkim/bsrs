@@ -63,7 +63,9 @@ enum Cmd {
     /// completes. Requires the server to be built with a Lua
     /// evaluator (the default `bsrs qs-manager` does this).
     Repl {
-        /// API key for RBAC (`lua_eval` is admin-class).
+        /// API key for RBAC (`lua_eval` is admin-class). Overrides
+        /// `BSRS_QS_API_KEY`, which every subcommand reads and which keeps
+        /// the key out of the process list.
         #[arg(long)]
         api_key: Option<String>,
         /// Skip the auto `environment_open` at start.
@@ -276,7 +278,7 @@ mod repl {
                 api_key,
                 no_env_open,
                 poll_ms,
-            } => (api_key.clone(), *no_env_open, *poll_ms),
+            } => (super::api_key(api_key.as_deref()), *no_env_open, *poll_ms),
             _ => unreachable!(),
         };
 
@@ -494,6 +496,16 @@ mod repl {
     }
 }
 
+/// The API key to send: `--api-key` if given, else `BSRS_QS_API_KEY`
+/// (empty means unset).
+fn api_key(flag: Option<&str>) -> Option<String> {
+    flag.map(str::to_string).or_else(|| {
+        std::env::var("BSRS_QS_API_KEY")
+            .ok()
+            .filter(|k| !k.is_empty())
+    })
+}
+
 /// `--timeout-ms` as a socket timeout: a negative value is libzmq's -1,
 /// no timeout.
 fn timeout(ms: i32) -> Option<Duration> {
@@ -639,6 +651,11 @@ fn dispatch(args: ClientArgs) -> Result<Value, String> {
             (method, parsed)
         }
     };
+    let mut params = params;
+    if let (Some(key), Some(obj)) = (api_key(None), params.as_object_mut()) {
+        // A key written into `raw` params is the caller's explicit choice.
+        obj.entry("api_key").or_insert(json!(key));
+    }
     let req = json!({"method": &method, "params": params});
     let bytes = serde_json::to_vec(&req).map_err(|e| format!("encode request: {e}"))?;
 

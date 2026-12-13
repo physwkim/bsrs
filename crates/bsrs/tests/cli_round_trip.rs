@@ -9,7 +9,7 @@
 
 #![cfg(feature = "cli")]
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::sleep;
@@ -51,11 +51,11 @@ impl Drop for Manager {
 }
 
 fn spawn_manager() -> Manager {
-    spawn_manager_env(&[])
+    spawn_manager_with(&[], &[])
 }
 
 #[allow(clippy::zombie_processes)]
-fn spawn_manager_env(envs: &[(&str, &str)]) -> Manager {
+fn spawn_manager_with(extra_args: &[&str], envs: &[(&str, &str)]) -> Manager {
     // The returned `Manager`'s Drop kills + waits the child, so this
     // does not actually leak. The lint can't see across struct boundaries.
     let id = rand_id();
@@ -87,6 +87,7 @@ fn spawn_manager_env(envs: &[(&str, &str)]) -> Manager {
             "--soft-motors",
             "1",
         ])
+        .args(extra_args)
         .envs(envs.iter().copied())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -110,11 +111,18 @@ fn spawn_manager_env(envs: &[(&str, &str)]) -> Manager {
 }
 
 fn run_client(addr: &str, args: &[&str]) -> (String, String, i32) {
-    run_client_env(addr, args, &[])
+    run_client_env(addr, args, &[], "")
 }
 
+/// Run `bsrs qs` with `envs` added (and no inherited `BSRS_QS_API_KEY`)
+/// and `input` on stdin.
 #[allow(clippy::zombie_processes)]
-fn run_client_env(addr: &str, args: &[&str], envs: &[(&str, &str)]) -> (String, String, i32) {
+fn run_client_env(
+    addr: &str,
+    args: &[&str],
+    envs: &[(&str, &str)],
+    input: &str,
+) -> (String, String, i32) {
     // We DO call `child.wait()` at the end of this function. The
     // zombie_processes lint trips because of the spawn-then-take-pipes
     // dance, not because we leak the handle.
@@ -123,11 +131,16 @@ fn run_client_env(addr: &str, args: &[&str], envs: &[(&str, &str)]) -> (String, 
         .arg("--address")
         .arg(addr)
         .args(args)
+        .env_remove("BSRS_QS_API_KEY")
         .envs(envs.iter().copied())
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn bsrs qs");
+    if let Some(mut i) = child.stdin.take() {
+        i.write_all(input.as_bytes()).expect("write client stdin");
+    }
     let mut stdout = String::new();
     let mut stderr = String::new();
     if let Some(mut o) = child.stdout.take() {
@@ -158,11 +171,12 @@ fn ping_returns_status_dict() {
 #[test]
 fn client_uses_curve_when_given_the_server_public_key() {
     let (server_pub, server_priv) = bsrs::qs::generate_zmq_keys().unwrap();
-    let m = spawn_manager_env(&[("QSERVER_ZMQ_PRIVATE_KEY", &server_priv)]);
+    let m = spawn_manager_with(&[], &[("QSERVER_ZMQ_PRIVATE_KEY", &server_priv)]);
     let (out, err, code) = run_client_env(
         &m.control,
         &["--timeout-ms", "3000", "ping"],
         &[("QSERVER_ZMQ_PUBLIC_KEY", &server_pub)],
+        "",
     );
     assert_eq!(code, 0, "stderr: {err}");
     assert!(out.contains("manager_state"), "CURVE ping: {out}");
@@ -171,8 +185,70 @@ fn client_uses_curve_when_given_the_server_public_key() {
         &m.control,
         &["--timeout-ms", "500", "ping"],
         &[("QSERVER_ZMQ_PUBLIC_KEY", "")],
+        "",
     );
     assert_ne!(code, 0, "plaintext client reached a CURVE server: {out}");
+}
+
+// The default group is read-only and `lua_eval` admin-class, so an
+// evaluation that returns proves the key reached the server.
+const STAFF_KEY_PERMISSIONS: &str = r#"
+    default_group = "viewer"
+    [user_groups.viewer]
+    read_only = true
+    [user_groups.staff]
+    admin = true
+    allowed_plans = [".*"]
+    allowed_devices = [".*"]
+    [api_keys]
+    "staff-key" = "staff"
+"#;
+
+// The client takes the key from BSRS_QS_API_KEY or `--api-key`, the flag
+// winning; with neither the caller is the read-only default group.
+#[test]
+fn client_sends_the_api_key_from_env_or_flag() {
+    let dir = tempfile::tempdir().unwrap();
+    let perms = dir.path().join("permissions.toml");
+    std::fs::write(&perms, STAFF_KEY_PERMISSIONS).unwrap();
+    let m = spawn_manager_with(&["--permissions", perms.to_str().unwrap()], &[]);
+    // The repl keeps a history file under $HOME.
+    let home = dir.path().to_str().unwrap();
+    // The repl opens the environment first, with the same key.
+    let repl = ["repl"];
+    let line = "return 40 + 2\n";
+
+    let (out, err, _) = run_client_env(
+        &m.control,
+        &repl,
+        &[("HOME", home), ("BSRS_QS_API_KEY", "staff-key")],
+        line,
+    );
+    assert!(out.contains("=> 42"), "env key: {out} / {err}");
+
+    let (out, err, _) = run_client_env(&m.control, &repl, &[("HOME", home)], line);
+    assert!(!out.contains("=> 42"), "no key must be refused: {out}");
+    assert!(err.contains("RBAC"), "{err}");
+
+    let (out, err, _) = run_client_env(
+        &m.control,
+        &["repl", "--api-key", "staff-key"],
+        &[("HOME", home), ("BSRS_QS_API_KEY", "not-a-key")],
+        line,
+    );
+    assert!(out.contains("=> 42"), "flag over env: {out} / {err}");
+
+    // Every other subcommand reads the variable too.
+    let (_, err, code) = run_client_env(
+        &m.control,
+        &["queue", "clear"],
+        &[("BSRS_QS_API_KEY", "staff-key")],
+        "",
+    );
+    assert_eq!(code, 0, "{err}");
+    let (_, err, code) = run_client_env(&m.control, &["queue", "clear"], &[], "");
+    assert_ne!(code, 0, "read-only default group cleared the queue");
+    assert!(err.contains("RBAC"), "{err}");
 }
 
 #[test]
