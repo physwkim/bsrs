@@ -2958,6 +2958,14 @@ async fn a_failed_item_leaves_the_queue_standing_when_the_worker_frees() {
     tokio::time::sleep(Duration::from_millis(300)).await;
 }
 
+/// Asserts `m` is the next message of the run `seq` tracks: same run id,
+/// sequence number one past the last.
+fn assert_next_seq(m: &Value, seq: &mut (String, u64)) {
+    assert_eq!(m["run_id"], json!(seq.0), "{m}");
+    seq.1 += 1;
+    assert_eq!(m["seq"], json!(seq.1), "{m}");
+}
+
 /// Next `QS_Request` message on `sub`, or `None` after 200 ms.
 fn next_request(sub: &Socket) -> Option<Value> {
     let msg = sub.recv_timeout(Duration::from_millis(200)).ok()?;
@@ -3026,6 +3034,11 @@ async fn request_pub_publishes_admitted_requests_without_credentials() {
     let r = rpc(&req, "status", json!({"api_key": "staff-key"}));
     assert_eq!(r["success"], true);
     let m = next_request(&sub).expect("status published");
+    // From here on every message must be numbered one past the last.
+    let mut seq = (
+        m["run_id"].as_str().expect("run_id").to_string(),
+        m["seq"].as_u64().expect("seq"),
+    );
     assert_eq!(m["method"], "status");
     assert_eq!(m["params"], json!({}));
     assert_eq!(m["user_group"], "staff");
@@ -3040,16 +3053,22 @@ async fn request_pub_publishes_admitted_requests_without_credentials() {
 
     // Same key, same id; another key, another id.
     rpc(&req, "ping", json!({"api_key": "staff-key"}));
-    assert_eq!(next_request(&sub).unwrap()["api_key_id"], json!(id));
+    let m = next_request(&sub).unwrap();
+    assert_next_seq(&m, &mut seq);
+    assert_eq!(m["api_key_id"], json!(id));
     rpc(&req, "ping", json!({"api_key": "other-key"}));
-    assert_ne!(next_request(&sub).unwrap()["api_key_id"], json!(id));
+    let m = next_request(&sub).unwrap();
+    assert_next_seq(&m, &mut seq);
+    assert_ne!(m["api_key_id"], json!(id));
 
     // Denied: the viewer may not add. The next message is the ping after
-    // it, so the denied request was never published.
+    // it, numbered without a gap, so the denied request was never
+    // published and took no number.
     let r = rpc(&req, "queue_item_add", json!({"item": {"name": "count"}}));
     assert_eq!(r["success"], false, "viewer add must be denied: {r}");
     rpc(&req, "ping", json!({}));
     let m = next_request(&sub).expect("ping after denial");
+    assert_next_seq(&m, &mut seq);
     assert_eq!(m["method"], "ping");
     assert_eq!(m["api_key_id"], Value::Null);
     assert_eq!(m["user_group"], "viewer");
@@ -3062,6 +3081,7 @@ async fn request_pub_publishes_admitted_requests_without_credentials() {
     );
     assert_eq!(r["success"], true, "{r}");
     let m = next_request(&sub).expect("lock published");
+    assert_next_seq(&m, &mut seq);
     assert_eq!(m["method"], "lock");
     assert_eq!(m["params"], json!({"queue": true}));
     assert!(!m.to_string().contains("lk-secret"), "{m}");
@@ -3074,10 +3094,79 @@ async fn request_pub_publishes_admitted_requests_without_credentials() {
     );
     assert_eq!(r["success"], false, "{r}");
     let m = next_request(&sub).expect("locked add published");
+    assert_next_seq(&m, &mut seq);
     assert_eq!(m["method"], "queue_item_add");
     assert_eq!(m["params"], json!({"item": {"name": "count"}}));
     assert_eq!(m["outcome"]["success"], false);
     assert_eq!(m["outcome"]["msg"], r["msg"]);
+
+    shutdown.shutdown();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+}
+
+// With a CURVE key the request stream is a CURVE server too: a subscriber
+// holding the server's public key receives it, a plaintext one does not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn request_pub_uses_the_server_curve_key() {
+    let (server_pub, server_priv) = bsrs::qs::generate_zmq_keys().unwrap();
+    let (client_pub, client_priv) = bsrs::qs::generate_zmq_keys().unwrap();
+    let server = Server::builder()
+        .control_address("tcp://127.0.0.1:*")
+        .document_address("tcp://127.0.0.1:*")
+        .request_address("tcp://127.0.0.1:*")
+        .registry(Registry::new())
+        .curve_private_key(&server_priv)
+        .build()
+        .expect("server build");
+    let request_endpoint = server.request_endpoint().expect("bound").to_string();
+    let shutdown = server.shutdown_handle();
+    tokio::spawn(async move {
+        let _ = server.run_async().await;
+    });
+    let req = curve_req_socket(
+        shutdown.control_endpoint(),
+        &server_pub,
+        &client_pub,
+        &client_priv,
+    );
+
+    let curve_sub = omq::Context::new().blocking_socket(
+        SocketType::Sub,
+        Options::default().curve_client(
+            CurveKeypair::generate(),
+            CurvePublicKey::from_z85(&server_pub).unwrap(),
+        ),
+    );
+    curve_sub
+        .subscribe(bsrs::qs::REQUEST_TOPIC.as_bytes())
+        .unwrap();
+    curve_sub.connect(request_endpoint.as_str()).unwrap();
+    let plain_sub = omq::Context::new().blocking_socket(SocketType::Sub, Options::default());
+    plain_sub
+        .subscribe(bsrs::qs::REQUEST_TOPIC.as_bytes())
+        .unwrap();
+    plain_sub.connect(request_endpoint.as_str()).unwrap();
+
+    let mut received = false;
+    for _ in 0..25 {
+        rpc(&req, "ping", json!({}));
+        if next_request(&curve_sub).is_some() {
+            received = true;
+            break;
+        }
+    }
+    assert!(
+        received,
+        "CURVE subscriber never received a request message"
+    );
+    // Both subscribers have had as long as the CURVE one needed to join.
+    for _ in 0..3 {
+        rpc(&req, "ping", json!({}));
+    }
+    assert!(
+        next_request(&plain_sub).is_none(),
+        "a plaintext subscriber received the CURVE request stream"
+    );
 
     shutdown.shutdown();
     tokio::time::sleep(Duration::from_millis(300)).await;

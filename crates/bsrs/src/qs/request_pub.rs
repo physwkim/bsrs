@@ -7,7 +7,7 @@
 //! and a JSON object
 //!
 //! ```json
-//! {"time": 1765637531.204, "method": "lua_eval",
+//! {"run_id": "6f1d…", "seq": 42, "time": 1765637531.204, "method": "lua_eval",
 //!  "params": {"source": "mv(m1, 5)"},
 //!  "api_key_id": "sha256:ba7816bf8f01cfea", "user_group": "staff",
 //!  "outcome": {"success": true, "msg": ""}}
@@ -17,7 +17,10 @@
 //! key appears only as `api_key_id`, a truncated SHA-256 fingerprint
 //! (`null` when the request had no key). PUB is lossy by nature: a
 //! subscriber that joins late or falls behind the high-water mark misses
-//! messages, and the daemon never waits for one.
+//! messages, and the daemon never waits for one. `seq` counts from 1 per
+//! `run_id` (one per server) and a dropped message still takes its number,
+//! so a subscriber sees every loss as a gap. With a CURVE key configured
+//! the socket is a CURVE server like the control socket.
 
 use std::sync::Mutex as StdMutex;
 
@@ -38,20 +41,37 @@ const CREDENTIAL_PARAMS: [&str; 2] = ["api_key", "lock_key"];
 
 /// The PUB socket admitted requests are published on.
 pub(crate) struct RequestPublisher {
-    socket: StdMutex<LingeringSocket>,
+    stream: StdMutex<Stream>,
+    run_id: String,
     endpoint: String,
 }
 
+/// The socket and the number of the next message, under one lock so the
+/// order of numbers is the order on the wire.
+struct Stream {
+    socket: LingeringSocket,
+    next_seq: u64,
+}
+
 impl RequestPublisher {
-    /// Bind the PUB socket.
-    pub(crate) fn bind(address: &str) -> Result<Self> {
-        let socket = LingeringSocket::new(SocketType::Pub, Options::default());
+    /// Bind the PUB socket, as a CURVE server when `curve_private_key_z85`
+    /// is given.
+    pub(crate) fn bind(address: &str, curve_private_key_z85: Option<&str>) -> Result<Self> {
+        let options = match curve_private_key_z85 {
+            Some(key) => crate::qs::curve::curve_server_options(key)?,
+            None => Options::default(),
+        };
+        let socket = LingeringSocket::new(SocketType::Pub, options);
         let endpoint = socket
             .bind(address)
             .map_err(|e| BsrsError::Backend(format!("zmq request PUB bind {address}: {e}")))?
             .to_string();
         Ok(Self {
-            socket: StdMutex::new(socket),
+            stream: StdMutex::new(Stream {
+                socket,
+                next_seq: 1,
+            }),
+            run_id: uuid::Uuid::new_v4().to_string(),
             endpoint,
         })
     }
@@ -69,17 +89,26 @@ impl RequestPublisher {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs_f64())
             .unwrap_or_default();
-        let payload =
-            serde_json::to_vec(&request_record(req, group, resp, time)).unwrap_or_default();
+        let mut stream = self.stream.lock().unwrap();
+        let seq = stream.next_seq;
+        stream.next_seq += 1;
+        let record = request_record(req, group, resp, &self.run_id, seq, time);
+        let payload = serde_json::to_vec(&record).unwrap_or_default();
         let msg = Message::multipart([REQUEST_TOPIC.as_bytes().to_vec(), payload]);
-        let s = self.socket.lock().unwrap();
-        if let Err(e) = s.try_send(msg) {
-            tracing::warn!(target: "bsrs-qs", "request PUB dropped {}: {e:?}", req.method);
+        if let Err(e) = stream.socket.try_send(msg) {
+            tracing::warn!(target: "bsrs-qs", "request PUB dropped seq {seq} ({}): {e:?}", req.method);
         }
     }
 }
 
-fn request_record(req: &QsRequest, group: &str, resp: &Value, time: f64) -> Value {
+fn request_record(
+    req: &QsRequest,
+    group: &str,
+    resp: &Value,
+    run_id: &str,
+    seq: u64,
+    time: f64,
+) -> Value {
     let mut params = req.params.clone();
     if let Some(obj) = params.as_object_mut() {
         for k in CREDENTIAL_PARAMS {
@@ -87,6 +116,8 @@ fn request_record(req: &QsRequest, group: &str, resp: &Value, time: f64) -> Valu
         }
     }
     json!({
+        "run_id": run_id,
+        "seq": seq,
         "time": time,
         "method": req.method,
         "params": params,
@@ -126,6 +157,8 @@ mod tests {
             ),
             "staff",
             &json!({"success": true, "msg": "", "qsize": 1}),
+            "run-a",
+            7,
             1.5,
         );
         assert_eq!(r["params"], json!({"item": {"name": "count"}}));
@@ -141,6 +174,8 @@ mod tests {
         assert_eq!(r["user_group"], "staff");
         assert_eq!(r["outcome"], json!({"success": true, "msg": ""}));
         assert_eq!(r["time"], 1.5);
+        assert_eq!(r["run_id"], "run-a");
+        assert_eq!(r["seq"], 7);
     }
 
     #[test]
@@ -149,6 +184,8 @@ mod tests {
             &req("re_pause", json!({"option": "deferred"})),
             "primary",
             &json!({"success": false, "msg": "no plan is running"}),
+            "run-a",
+            1,
             0.0,
         );
         assert_eq!(r["api_key_id"], Value::Null);

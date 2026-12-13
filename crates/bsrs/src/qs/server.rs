@@ -173,8 +173,10 @@ impl ServerBuilder {
     }
     /// Publish every request the RBAC gate admits on a PUB socket bound to
     /// `addr` (topic [`REQUEST_TOPIC`](crate::qs::REQUEST_TOPIC), JSON body
-    /// with method, params minus credentials, api_key fingerprint, group
-    /// and outcome). Without this no such socket is bound.
+    /// with run id, sequence number, method, params minus credentials,
+    /// api_key fingerprint, group and outcome). The socket uses the CURVE
+    /// key of the control socket, if any. Without this no such socket is
+    /// bound.
     pub fn request_address(mut self, addr: impl Into<String>) -> Self {
         self.request_address = Some(addr.into());
         self
@@ -202,7 +204,7 @@ impl ServerBuilder {
         let request_pub = self
             .request_address
             .as_deref()
-            .map(RequestPublisher::bind)
+            .map(|a| RequestPublisher::bind(a, curve_key.as_deref()))
             .transpose()?
             .map(Arc::new);
         // Count documents on the broadcast path
