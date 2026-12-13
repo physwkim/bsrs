@@ -9,8 +9,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use bsrs::backends::soft::SoftDetector;
-use bsrs::core::msg::ReadableObj;
+use bsrs::backends::soft::{SoftDetector, SoftMotor};
+use bsrs::core::msg::{LocatableObj, ReadableObj};
 use bsrs::qs::{Registry, Server, ServerShutdown};
 use omq::blocking::Socket;
 use omq::{CurveKeypair, CurvePublicKey, CurveSecretKey, Message, Options, SocketType};
@@ -3434,6 +3434,45 @@ async fn history_names_the_runs_each_item_opened() {
         .find(|i| i["name"] == "queue_stop")
         .expect("{history}");
     assert_eq!(stop["result"]["run_uids"], json!([]), "{stop}");
+    shutdown.shutdown();
+}
+
+/// bluesky's `mv(device, target)` item, executed at once, moves the device
+/// and is archived as having opened no run; a device that cannot move is
+/// refused before anything runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bluesky_mv_item_moves_its_device() {
+    let motor = Arc::new(SoftMotor::new("m1", Some(0.0)));
+    let mut reg = Registry::new();
+    reg.register_positioner("m1", motor.clone());
+    reg.register_readable("det1", SoftDetector::new("det1") as Arc<dyn ReadableObj>);
+    reg.register_plan_mv("mv");
+    let shutdown = spawn_server(reg);
+    let req = req_socket(shutdown.control_endpoint());
+    assert_eq!(rpc(&req, "environment_open", json!({}))["success"], true);
+    let mv = |args: Value| json!({"item": {"item_type": "plan", "name": "mv", "args": args}});
+
+    let r = rpc(&req, "queue_item_execute", mv(json!(["det1", 1.0])));
+    assert_eq!(r["success"], false, "{r}");
+    assert_eq!(
+        r["msg"],
+        "plan build failed: mv: det1 is not a movable device"
+    );
+
+    let r = rpc(&req, "queue_item_execute", mv(json!(["m1", 0.5])));
+    assert_eq!(r["success"], true, "{r}");
+    let mut history = Value::Null;
+    for _ in 0..50 {
+        history = rpc(&req, "history_get", json!({}));
+        if history["items"].as_array().is_some_and(|i| !i.is_empty()) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let result = &history["items"][0]["result"];
+    assert_eq!(result["exit_status"], "no-run", "{history}");
+    assert_eq!(result["run_uids"], json!([]), "{history}");
+    assert_eq!(motor.locate_dyn().await.unwrap().readback, 0.5);
     shutdown.shutdown();
 }
 

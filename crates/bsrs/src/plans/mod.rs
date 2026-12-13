@@ -292,12 +292,23 @@ pub mod stubs {
     /// pattern (e.g. sample position + detector distance together). The
     /// single-motor [`mv`] is the one-element case.
     pub fn mv_many(moves: Vec<(Arc<dyn MovableObj>, f64)>) -> Plan {
+        mv_many_with(moves, None, None)
+    }
+
+    /// [`mv_many`] with bluesky's `group` (the name the moves are waited on
+    /// as, `"mv"` when `None`) and `timeout` (the longest the wait may take).
+    pub fn mv_many_with(
+        moves: Vec<(Arc<dyn MovableObj>, f64)>,
+        group: Option<String>,
+        timeout: Option<Duration>,
+    ) -> Plan {
+        let group = group.unwrap_or_else(|| "mv".into());
         plan_box(async_stream::stream! {
             for (motor, value) in &moves {
-                yield Msg::Set { obj: motor.clone(), value: *value, group: Some("mv".into()) };
+                yield Msg::Set { obj: motor.clone(), value: *value, group: Some(group.clone()) };
             }
             // One wait for the whole group — parallel motion, single barrier.
-            yield Msg::Wait { group: "mv".into(), error_on_timeout: true, timeout: None };
+            yield Msg::Wait { group: group.clone(), error_on_timeout: true, timeout };
         })
     }
 

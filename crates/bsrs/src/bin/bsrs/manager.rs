@@ -106,6 +106,7 @@ pub async fn run(args: ManagerArgs) -> i32 {
         reg.register_positioner(&name, motor);
     }
     reg.register_plan_count("count");
+    reg.register_plan_mv("mv");
 
     // Register CA-backed devices supplied via flags. Bootstrap CA
     // first (sync, off-runtime). Each `--ca-motor name=val:rbv`

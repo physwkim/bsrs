@@ -604,6 +604,110 @@ impl Registry {
         };
         self.register_plan_with_meta(name, factory, meta);
     }
+
+    /// Convenience: register bluesky's `mv(*args, group=None, timeout=None)`
+    /// (plan_stubs.py `mv`): `args` alternate a movable device's name and its
+    /// absolute target, the devices move together, and the plan waits for
+    /// all. It opens no run.
+    pub fn register_plan_mv(&mut self, name: impl Into<String>) {
+        let factory: PlanFactory = Arc::new(|reg, args| {
+            let mv = parse_mv_args(args)?;
+            let mut moves = Vec::with_capacity(mv.moves.len());
+            for (device, target) in mv.moves {
+                let obj = reg
+                    .movable(&device)
+                    .ok_or_else(|| format!("mv: {device} is not a movable device"))?
+                    .clone();
+                moves.push((obj, target));
+            }
+            Ok(crate::plans::stubs::mv_many_with(
+                moves, mv.group, mv.timeout,
+            ))
+        });
+        let meta = PlanMeta {
+            description: Some(
+                "Move one or more devices to absolute targets, together, and wait for all."
+                    .to_string(),
+            ),
+            parameters: vec![
+                ParamSpec::new("args", ParamKind::VarPositional)
+                    .with_description("device1, value1, device2, value2, ..."),
+                ParamSpec::new("group", ParamKind::KeywordOnly)
+                    .with_type("str")
+                    .with_default("None")
+                    .with_description("The name the moves are waited on as."),
+                ParamSpec::new("timeout", ParamKind::KeywordOnly)
+                    .with_type("float")
+                    .with_default("None")
+                    .with_description("The longest the wait for the moves may take, in seconds."),
+            ],
+        };
+        self.register_plan_with_meta(name, factory, meta);
+    }
+}
+
+/// An `mv` queue item's arguments.
+#[derive(Debug, PartialEq)]
+struct MvArgs {
+    moves: Vec<(String, f64)>,
+    group: Option<String>,
+    timeout: Option<std::time::Duration>,
+}
+
+/// `mv(*args, group=None, timeout=None)` from a queue item: `args` as
+/// (device, target) pairs, each device once. bluesky passes further kwargs to
+/// `obj.set()`, which takes only the target in bsrs, so they are refused.
+fn parse_mv_args(args: &Value) -> Result<MvArgs, String> {
+    let obj = args
+        .as_object()
+        .ok_or_else(|| format!("mv args must be object; got {args}"))?;
+    let positional = match obj.get("args") {
+        None | Some(Value::Null) => &[][..],
+        Some(Value::Array(a)) => a.as_slice(),
+        Some(other) => return Err(format!("mv: args {other} is not a list")),
+    };
+    if positional.is_empty() || positional.len() % 2 != 0 {
+        return Err("mv takes (device, target) pairs".to_string());
+    }
+    let mut moves: Vec<(String, f64)> = Vec::with_capacity(positional.len() / 2);
+    for pair in positional.chunks(2) {
+        let device = pair[0]
+            .as_str()
+            .ok_or_else(|| format!("mv: device {} is not a device name", pair[0]))?;
+        let target = pair[1]
+            .as_f64()
+            .ok_or_else(|| format!("mv: target {} for {device} is not a number", pair[1]))?;
+        if moves.iter().any(|(d, _)| d == device) {
+            return Err(format!("mv got {device} twice"));
+        }
+        moves.push((device.to_owned(), target));
+    }
+    let (mut group, mut timeout) = (None, None);
+    if let Some(kwargs) = obj.get("kwargs").filter(|k| !k.is_null()) {
+        let kwargs = kwargs
+            .as_object()
+            .ok_or_else(|| format!("mv: kwargs {kwargs} is not a map"))?;
+        for (key, value) in kwargs {
+            match (key.as_str(), value) {
+                ("group" | "timeout", Value::Null) => {}
+                ("group", Value::String(g)) => group = Some(g.clone()),
+                ("group", v) => return Err(format!("mv: group {v} is not a name")),
+                ("timeout", v) => {
+                    let secs = v
+                        .as_f64()
+                        .filter(|s| s.is_finite() && *s >= 0.0)
+                        .ok_or_else(|| format!("mv: timeout {v} is not a number of seconds"))?;
+                    timeout = Some(std::time::Duration::from_secs_f64(secs));
+                }
+                (other, _) => return Err(format!("mv passes no argument {other:?} to set")),
+            }
+        }
+    }
+    Ok(MvArgs {
+        moves,
+        group,
+        timeout,
+    })
 }
 
 /// `count(detectors, num)` from a queue item: bluesky's `args: [[names],
@@ -734,6 +838,64 @@ mod tests {
         let exposure = registry.movable("det_acquire_time").unwrap();
         exposure.set_dyn(0.5).await.await.unwrap();
         assert_eq!(acquire_time.get().await.unwrap(), 0.5);
+    }
+
+    #[test]
+    fn mv_takes_bluesky_device_target_pairs() {
+        use serde_json::json;
+        let parse = |v: Value| parse_mv_args(&v).unwrap();
+        assert_eq!(
+            parse(json!({"args": ["m1", 0.5]})),
+            MvArgs {
+                moves: vec![("m1".into(), 0.5)],
+                group: None,
+                timeout: None
+            }
+        );
+        assert_eq!(
+            parse(json!({"args": ["m1", 1, "m2", -2.5],
+                         "kwargs": {"group": "g", "timeout": 2.5}})),
+            MvArgs {
+                moves: vec![("m1".into(), 1.0), ("m2".into(), -2.5)],
+                group: Some("g".into()),
+                timeout: Some(std::time::Duration::from_secs_f64(2.5))
+            }
+        );
+        let nulls = parse(json!({"args": ["m1", 0.5], "kwargs": {"group": null, "timeout": null}}));
+        assert_eq!((nulls.group, nulls.timeout), (None, None));
+    }
+
+    #[test]
+    fn mv_refuses_what_it_cannot_read() {
+        use serde_json::json;
+        for (item, why) in [
+            (json!({}), "mv takes (device, target) pairs"),
+            (json!({"args": ["m1"]}), "mv takes (device, target) pairs"),
+            (json!({"args": "m1"}), "mv: args \"m1\" is not a list"),
+            (
+                json!({"args": [1, 0.5]}),
+                "mv: device 1 is not a device name",
+            ),
+            (
+                json!({"args": ["m1", "far"]}),
+                "mv: target \"far\" for m1 is not a number",
+            ),
+            (json!({"args": ["m1", 1, "m1", 2]}), "mv got m1 twice"),
+            (
+                json!({"args": ["m1", 1], "kwargs": {"settle": 1}}),
+                "mv passes no argument \"settle\" to set",
+            ),
+            (
+                json!({"args": ["m1", 1], "kwargs": {"timeout": -1}}),
+                "mv: timeout -1 is not a number of seconds",
+            ),
+            (
+                json!({"args": ["m1", 1], "kwargs": {"group": 3}}),
+                "mv: group 3 is not a name",
+            ),
+        ] {
+            assert_eq!(parse_mv_args(&item).unwrap_err(), why, "{item}");
+        }
     }
 
     #[test]
