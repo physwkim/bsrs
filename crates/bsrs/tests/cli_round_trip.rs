@@ -50,8 +50,12 @@ impl Drop for Manager {
     }
 }
 
-#[allow(clippy::zombie_processes)]
 fn spawn_manager() -> Manager {
+    spawn_manager_env(&[])
+}
+
+#[allow(clippy::zombie_processes)]
+fn spawn_manager_env(envs: &[(&str, &str)]) -> Manager {
     // The returned `Manager`'s Drop kills + waits the child, so this
     // does not actually leak. The lint can't see across struct boundaries.
     let id = rand_id();
@@ -83,6 +87,7 @@ fn spawn_manager() -> Manager {
             "--soft-motors",
             "1",
         ])
+        .envs(envs.iter().copied())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -104,8 +109,12 @@ fn spawn_manager() -> Manager {
     panic!("manager did not bind {control} within 3s");
 }
 
-#[allow(clippy::zombie_processes)]
 fn run_client(addr: &str, args: &[&str]) -> (String, String, i32) {
+    run_client_env(addr, args, &[])
+}
+
+#[allow(clippy::zombie_processes)]
+fn run_client_env(addr: &str, args: &[&str], envs: &[(&str, &str)]) -> (String, String, i32) {
     // We DO call `child.wait()` at the end of this function. The
     // zombie_processes lint trips because of the spawn-then-take-pipes
     // dance, not because we leak the handle.
@@ -114,6 +123,7 @@ fn run_client(addr: &str, args: &[&str]) -> (String, String, i32) {
         .arg("--address")
         .arg(addr)
         .args(args)
+        .envs(envs.iter().copied())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -140,6 +150,29 @@ fn ping_returns_status_dict() {
         out.contains("manager_state"),
         "ping should return status dict: {out}"
     );
+}
+
+// The client speaks CURVE exactly when it holds the server's public key:
+// with it the round trip succeeds, without it the CURVE server never
+// answers.
+#[test]
+fn client_uses_curve_when_given_the_server_public_key() {
+    let (server_pub, server_priv) = bsrs::qs::generate_zmq_keys().unwrap();
+    let m = spawn_manager_env(&[("QSERVER_ZMQ_PRIVATE_KEY", &server_priv)]);
+    let (out, err, code) = run_client_env(
+        &m.control,
+        &["--timeout-ms", "3000", "ping"],
+        &[("QSERVER_ZMQ_PUBLIC_KEY", &server_pub)],
+    );
+    assert_eq!(code, 0, "stderr: {err}");
+    assert!(out.contains("manager_state"), "CURVE ping: {out}");
+
+    let (out, _, code) = run_client_env(
+        &m.control,
+        &["--timeout-ms", "500", "ping"],
+        &[("QSERVER_ZMQ_PUBLIC_KEY", "")],
+    );
+    assert_ne!(code, 0, "plaintext client reached a CURVE server: {out}");
 }
 
 #[test]

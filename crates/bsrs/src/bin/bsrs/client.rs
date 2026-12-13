@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use clap::{Args, Subcommand};
 use omq::blocking::Socket;
-use omq::{Message, Options, SocketType};
+use omq::{CurveKeypair, CurvePublicKey, Message, Options, SocketType};
 use serde_json::{json, Value};
 
 /// Top-level args for `bsrs qs`.
@@ -500,8 +500,22 @@ fn timeout(ms: i32) -> Option<Duration> {
     u64::try_from(ms).ok().map(Duration::from_millis)
 }
 
+/// The REQ socket every subcommand uses. CURVE is on when
+/// `QSERVER_ZMQ_PUBLIC_KEY` holds the server's public key, the variable the
+/// reference `qserver` reads (qserver_cli.py:1389); empty means unset.
 fn req_socket(address: &str) -> Result<Socket, String> {
-    let sock = omq::Context::new().blocking_socket(SocketType::Req, Options::default());
+    let options = match std::env::var("QSERVER_ZMQ_PUBLIC_KEY") {
+        Ok(key) if !key.is_empty() => {
+            let server = CurvePublicKey::from_z85(&key)
+                .map_err(|e| format!("QSERVER_ZMQ_PUBLIC_KEY: {e}"))?;
+            // The server admits any client key (no authenticator), so a
+            // fresh pair per socket is enough.
+            Options::default().curve_client(CurveKeypair::generate(), server)
+        }
+        Ok(_) | Err(std::env::VarError::NotPresent) => Options::default(),
+        Err(e) => return Err(format!("QSERVER_ZMQ_PUBLIC_KEY: {e}")),
+    };
+    let sock = omq::Context::new().blocking_socket(SocketType::Req, options);
     sock.connect(address)
         .map_err(|e| format!("connect {address}: {e}"))?;
     Ok(sock)
