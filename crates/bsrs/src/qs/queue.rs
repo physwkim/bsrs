@@ -81,9 +81,36 @@ impl QueuedItem {
     }
 
     /// Attach a result (used when archiving into history).
-    pub fn with_result(mut self, result: Value) -> Self {
-        self.result = Some(result);
+    pub fn with_result(mut self, result: ItemResult) -> Self {
+        let mut v = json!({ "exit_status": result.exit_status, "run_uids": result.run_uids });
+        if let Some(reason) = result.reason {
+            v["reason"] = reason.into();
+        }
+        self.result = Some(v);
         self
+    }
+}
+
+/// What a history entry's `result` says an item came to. Every entry lists
+/// the runs it opened, empty for one that opened none, as
+/// bluesky-queueserver's `result.run_uids` does (plan_queue_ops.py
+/// `_set_processed_item_as_completed`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ItemResult {
+    pub exit_status: String,
+    pub run_uids: Vec<String>,
+    pub reason: Option<String>,
+}
+
+impl ItemResult {
+    /// An item that opened no run: an instruction, or a plan that could not
+    /// start.
+    pub fn no_run(exit_status: &str, reason: Option<String>) -> Self {
+        Self {
+            exit_status: exit_status.into(),
+            run_uids: Vec::new(),
+            reason,
+        }
     }
 }
 

@@ -3395,6 +3395,48 @@ async fn an_items_meta_from_queue_item_add_lands_in_its_runstart() {
     shutdown.shutdown();
 }
 
+/// Every history entry lists the runs its item opened, as bluesky's
+/// `result.run_uids` does: a plan its run's uid, an instruction none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn history_names_the_runs_each_item_opened() {
+    let mut reg = Registry::new();
+    reg.register_readable("det1", SoftDetector::new("det1") as Arc<dyn ReadableObj>);
+    reg.register_plan_count("count");
+    let (shutdown, sub) = spawn_server_with_documents(reg);
+    let req = req_socket(shutdown.control_endpoint());
+    assert_eq!(rpc(&req, "environment_open", json!({}))["success"], true);
+    for item in [
+        json!({"name": "count", "args": ["det1", 1]}),
+        json!({"item_type": "instruction", "name": "queue_stop"}),
+    ] {
+        let r = rpc(&req, "queue_item_add", json!({ "item": item }));
+        assert_eq!(r["success"], true, "{r}");
+    }
+    assert_eq!(rpc(&req, "queue_start", json!({}))["success"], true);
+    let docs = documents_to_stop(&sub);
+    let start = &docs.iter().find(|(n, _)| n == "start").expect("a start").1;
+    let mut history = Value::Null;
+    for _ in 0..50 {
+        history = rpc(&req, "history_get", json!({}));
+        if history["items"].as_array().is_some_and(|i| i.len() == 2) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let items = history["items"].as_array().expect("history items");
+    let plan = items
+        .iter()
+        .find(|i| i["name"] == "count")
+        .expect("{history}");
+    assert_eq!(plan["result"]["run_uids"], json!([start["uid"]]), "{plan}");
+    let stop = items
+        .iter()
+        .find(|i| i["name"] == "queue_stop")
+        .expect("{history}");
+    assert_eq!(stop["result"]["run_uids"], json!([]), "{stop}");
+    shutdown.shutdown();
+}
+
 /// bluesky's `count(detectors, num)` item, the detector list first, counts
 /// those detectors: the start names them and each reading is an event.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

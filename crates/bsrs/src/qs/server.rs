@@ -14,7 +14,7 @@ use crate::qs::dispatch::dispatch;
 use crate::qs::env_hook::EnvironmentHook;
 use crate::qs::lua_eval::LuaEvaluator;
 use crate::qs::permissions::Permissions;
-use crate::qs::queue::PlanQueue;
+use crate::qs::queue::{ItemResult, PlanQueue};
 use crate::qs::registry::Registry;
 use crate::qs::request_pub::RequestPublisher;
 use crate::qs::state::{EState, EngineState};
@@ -528,7 +528,7 @@ pub(crate) async fn execute_queue_loop(
         // Handle instruction items (ref: manager.py:1154-1165).
         if item.item_type == "instruction" {
             if item.name == "queue_stop" {
-                let archived = item.with_result(serde_json::json!({"exit_status": "completed"}));
+                let archived = item.with_result(ItemResult::no_run("completed", None));
                 queue.lock().unwrap().push_history(archived);
                 state.lock().unwrap().queue_stop_pending = true;
                 continue; // next iteration checks queue_stop_pending and exits
@@ -536,10 +536,7 @@ pub(crate) async fn execute_queue_loop(
                 // Uniform rule: any item that cannot start stops the queue.
                 tracing::error!("queue: unknown instruction: {}", item.name);
                 let reason = format!("unknown instruction: {}", item.name);
-                let archived = item.with_result(serde_json::json!({
-                    "exit_status": "fail",
-                    "reason": reason,
-                }));
+                let archived = item.with_result(ItemResult::no_run("fail", Some(reason)));
                 queue.lock().unwrap().push_history(archived);
                 idle_out(&state, true);
                 return;
@@ -554,10 +551,9 @@ pub(crate) async fn execute_queue_loop(
                 // disable), instead of silently skipping to the next item.
                 tracing::error!("queue: unknown plan {}", item.name);
                 state.lock().unwrap().plans_failed += 1;
-                let archived = item.clone().with_result(serde_json::json!({
-                    "exit_status": "fail",
-                    "reason": "unknown plan",
-                }));
+                let archived = item
+                    .clone()
+                    .with_result(ItemResult::no_run("fail", Some("unknown plan".into())));
                 queue.lock().unwrap().push_history(archived);
                 idle_out(&state, true);
                 return;
@@ -569,10 +565,10 @@ pub(crate) async fn execute_queue_loop(
                 // Same rule as the unknown-plan arm above.
                 tracing::error!("queue: plan {} build failed: {e}", item.name);
                 state.lock().unwrap().plans_failed += 1;
-                let archived = item.clone().with_result(serde_json::json!({
-                    "exit_status": "fail",
-                    "reason": format!("plan build failed: {e}"),
-                }));
+                let archived = item.clone().with_result(ItemResult::no_run(
+                    "fail",
+                    Some(format!("plan build failed: {e}")),
+                ));
                 queue.lock().unwrap().push_history(archived);
                 idle_out(&state, true);
                 return;
@@ -642,10 +638,13 @@ async fn run_plan_item(
     };
     #[cfg(feature = "metrics")]
     crate::qs::metrics::run_finished(&exit_status);
-    let run_uid = run_result
+    // An `Err` (a plan already running, or a run that failed to close)
+    // brings no uids back.
+    let run_uids = run_result
         .as_ref()
-        .ok()
-        .and_then(|r| r.run_uids.last().cloned());
+        .map(|r| r.run_uids.clone())
+        .unwrap_or_default();
+    let run_uid = run_uids.last().cloned();
     // Bookkeeping after the run.
     {
         let mut s = state.lock().unwrap();
@@ -673,11 +672,11 @@ async fn run_plan_item(
         }
     }
     // Archive the item with its result.
-    let archived = item.clone().with_result(serde_json::json!({
-        "exit_status": exit_status,
-        "run_uid": run_uid,
-        "reason": reason,
-    }));
+    let archived = item.clone().with_result(ItemResult {
+        exit_status: exit_status.clone(),
+        run_uids,
+        reason: Some(reason),
+    });
     queue.lock().unwrap().push_history(archived);
     exit_status
 }
