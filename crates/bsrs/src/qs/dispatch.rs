@@ -1200,12 +1200,9 @@ fn queue_item_remove(queue: &Arc<StdMutex<PlanQueue>>, params: &Value) -> Value 
 }
 
 fn queue_item_remove_batch(queue: &Arc<StdMutex<PlanQueue>>, params: &Value) -> Value {
-    let uids = match params.get("uids").and_then(|v| v.as_array()) {
-        Some(a) => a
-            .iter()
-            .filter_map(|v| v.as_str().map(String::from))
-            .collect::<Vec<_>>(),
-        None => return err("missing 'uids' array"),
+    let uids = match batch_uids(params) {
+        Ok(uids) => uids,
+        Err(e) => return err(e),
     };
     let mut removed = Vec::new();
     {
@@ -1262,13 +1259,26 @@ fn queue_item_move(queue: &Arc<StdMutex<PlanQueue>>, params: &Value) -> Value {
     }
 }
 
+/// A batch call's `uids`; an entry that is not a uid string is refused, not
+/// left out of the batch.
+fn batch_uids(params: &Value) -> Result<Vec<String>, String> {
+    params
+        .get("uids")
+        .and_then(|v| v.as_array())
+        .ok_or("missing 'uids' array")?
+        .iter()
+        .map(|v| {
+            v.as_str()
+                .map(String::from)
+                .ok_or_else(|| format!("uids: {v} is not a uid"))
+        })
+        .collect()
+}
+
 fn queue_item_move_batch(queue: &Arc<StdMutex<PlanQueue>>, params: &Value) -> Value {
-    let uids: Vec<String> = match params.get("uids").and_then(|v| v.as_array()) {
-        Some(a) => a
-            .iter()
-            .filter_map(|v| v.as_str().map(String::from))
-            .collect(),
-        None => return err("missing 'uids' array"),
+    let uids = match batch_uids(params) {
+        Ok(uids) => uids,
+        Err(e) => return err(e),
     };
 
     // Destination — exactly one of pos_dest / before_uid / after_uid (JSON null

@@ -3394,3 +3394,53 @@ async fn an_items_meta_from_queue_item_add_lands_in_its_runstart() {
     assert_eq!(history["items"][0]["meta"], meta);
     shutdown.shutdown();
 }
+
+/// bluesky's `count(detectors, num)` item, the detector list first, counts
+/// those detectors: the start names them and each reading is an event.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bluesky_count_item_reads_its_detectors() {
+    let mut reg = Registry::new();
+    reg.register_readable("det1", SoftDetector::new("det1") as Arc<dyn ReadableObj>);
+    reg.register_plan_count("count");
+    let (shutdown, sub) = spawn_server_with_documents(reg);
+    let req = req_socket(shutdown.control_endpoint());
+    assert_eq!(rpc(&req, "environment_open", json!({}))["success"], true);
+    let r = rpc(
+        &req,
+        "queue_item_add",
+        json!({"item": {"name": "count", "args": [["det1"]], "kwargs": {"num": 2}}}),
+    );
+    assert_eq!(r["success"], true, "{r}");
+    assert_eq!(rpc(&req, "queue_start", json!({}))["success"], true);
+    let docs = documents_to_stop(&sub);
+    let start = &docs.iter().find(|(n, _)| n == "start").expect("a start").1;
+    assert_eq!(start["detectors"], json!(["det1"]));
+    assert_eq!(docs.iter().filter(|(n, _)| n == "event").count(), 2);
+    shutdown.shutdown();
+}
+
+/// A batch whose uids hold something that is not a uid is refused whole,
+/// not run on the rest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_batch_with_a_non_uid_is_refused() {
+    let mut reg = Registry::new();
+    reg.register_plan_count("count");
+    let shutdown = spawn_server(reg);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let req = req_socket(shutdown.control_endpoint());
+    let r = rpc(
+        &req,
+        "queue_item_add",
+        json!({"item": {"name": "count", "args": ["det1", 1]}}),
+    );
+    let uid = r["item"]["item_uid"].clone();
+    for method in ["queue_item_remove_batch", "queue_item_move_batch"] {
+        let r = rpc(&req, method, json!({"uids": [uid, 5], "pos_dest": "front"}));
+        assert_eq!(r["success"], false, "{method}: {r}");
+    }
+    assert_eq!(
+        rpc(&req, "queue_get", json!({}))["items"][0]["item_uid"],
+        uid
+    );
+    shutdown.shutdown();
+}

@@ -606,43 +606,66 @@ impl Registry {
     }
 }
 
+/// `count(detectors, num)` from a queue item: bluesky's `args: [[names],
+/// num]` or kwargs `detectors` / `num`, and bsrs's flat `args: [name...,
+/// num]`. An argument that fits neither is refused, never dropped.
 fn parse_count_args(args: &Value) -> Result<(Vec<String>, usize), String> {
-    // Accept both kwargs- and positional-style.
-    if let Some(obj) = args.as_object() {
-        let detectors = obj
-            .get("args")
-            .and_then(|a| a.as_array())
-            .map(|a| {
-                a.iter()
-                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                    .collect::<Vec<_>>()
+    let obj = args
+        .as_object()
+        .ok_or_else(|| format!("count args must be object; got {args}"))?;
+    let names = |list: &[Value]| -> Result<Vec<String>, String> {
+        list.iter()
+            .map(|d| {
+                d.as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| format!("count: detector {d} is not a device name"))
             })
-            .or_else(|| {
-                obj.get("kwargs")
-                    .and_then(|k| k.get("detectors"))
-                    .and_then(|d| d.as_array())
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                            .collect::<Vec<_>>()
-                    })
-            })
-            .unwrap_or_default();
-        let num = obj
-            .get("kwargs")
-            .and_then(|k| k.get("num"))
-            .and_then(|n| n.as_u64())
-            .or_else(|| {
-                obj.get("args")
-                    .and_then(|a| a.as_array())
-                    .and_then(|a| a.last())
-                    .and_then(|v| v.as_u64())
-            })
-            .ok_or_else(|| "count: missing 'num' argument".to_string())? as usize;
-        Ok((detectors, num))
-    } else {
-        Err(format!("count args must be object; got {args}"))
+            .collect()
+    };
+    let number = |n: &Value| {
+        n.as_u64()
+            .ok_or_else(|| format!("count: num {n} is not a count"))
+    };
+    let positional = match obj.get("args") {
+        None | Some(Value::Null) => &[][..],
+        Some(Value::Array(a)) => a.as_slice(),
+        Some(other) => return Err(format!("count: args {other} is not a list")),
+    };
+    let (mut detectors, mut num) = match positional {
+        [Value::Array(dets), rest @ ..] => match rest {
+            [] => (Some(names(dets)?), None),
+            [n] => (Some(names(dets)?), Some(number(n)?)),
+            _ => return Err("count takes (detectors, num)".to_string()),
+        },
+        [] => (None, None),
+        [names_flat @ .., last] if last.is_number() => {
+            (Some(names(names_flat)?), Some(number(last)?))
+        }
+        flat => (Some(names(flat)?), None),
+    };
+    if let Some(kwargs) = obj.get("kwargs").filter(|k| !k.is_null()) {
+        let kwargs = kwargs
+            .as_object()
+            .ok_or_else(|| format!("count: kwargs {kwargs} is not a map"))?;
+        for (key, value) in kwargs {
+            match key.as_str() {
+                "detectors" if detectors.is_some() => {
+                    return Err("count got detectors twice".to_string())
+                }
+                "detectors" => {
+                    let list = value
+                        .as_array()
+                        .ok_or_else(|| format!("count: detectors {value} is not a list"))?;
+                    detectors = Some(names(list)?);
+                }
+                "num" if num.is_some() => return Err("count got num twice".to_string()),
+                "num" => num = Some(number(value)?),
+                other => return Err(format!("count takes no argument {other:?}")),
+            }
+        }
     }
+    let num = num.ok_or_else(|| "count: missing 'num' argument".to_string())? as usize;
+    Ok((detectors.unwrap_or_default(), num))
 }
 
 #[cfg(test)]
@@ -711,5 +734,51 @@ mod tests {
         let exposure = registry.movable("det_acquire_time").unwrap();
         exposure.set_dyn(0.5).await.await.unwrap();
         assert_eq!(acquire_time.get().await.unwrap(), 0.5);
+    }
+
+    #[test]
+    fn count_takes_bluesky_and_flat_detector_lists() {
+        use serde_json::json;
+        let parsed = |v: Value| parse_count_args(&v);
+        let det = |n: &[&str]| n.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // bluesky's count(detectors, num): the list is the first argument.
+        assert_eq!(
+            parsed(json!({"args": [["a", "b"]], "kwargs": {"num": 2}})),
+            Ok((det(&["a", "b"]), 2))
+        );
+        assert_eq!(parsed(json!({"args": [["a"], 3]})), Ok((det(&["a"]), 3)));
+        assert_eq!(
+            parsed(json!({"kwargs": {"detectors": ["a"], "num": 1}})),
+            Ok((det(&["a"]), 1))
+        );
+        // bsrs's flat names, then num.
+        assert_eq!(
+            parsed(json!({"args": ["a", "b", 4]})),
+            Ok((det(&["a", "b"]), 4))
+        );
+        assert_eq!(
+            parsed(json!({"args": ["a"], "kwargs": {"num": 5}})),
+            Ok((det(&["a"]), 5))
+        );
+    }
+
+    /// What fits neither shape is refused: dropping it ran a count of
+    /// nothing.
+    #[test]
+    fn count_refuses_what_it_cannot_read() {
+        use serde_json::json;
+        for bad in [
+            json!({"args": [["a", 1]], "kwargs": {"num": 1}}),
+            json!({"args": ["a", ["b"]], "kwargs": {"num": 1}}),
+            json!({"args": [["a"], 1, 2]}),
+            json!({"args": [["a"], 1.5]}),
+            json!({"args": [["a"]], "kwargs": {"num": 1, "delay": 0.1}}),
+            json!({"args": [["a"]], "kwargs": {"detectors": ["b"], "num": 1}}),
+            json!({"args": [["a"], 1], "kwargs": {"num": 1}}),
+            json!({"args": "a", "kwargs": {"num": 1}}),
+            json!({"args": [["a"]]}),
+        ] {
+            assert!(parse_count_args(&bad).is_err(), "{bad}");
+        }
     }
 }
