@@ -273,15 +273,24 @@ fn eval_in(lua: &Lua, source: &str) -> EvalResult {
     }
 }
 
+/// The chunk name errors carry. Unnamed, mlua names a chunk after the Rust
+/// line that loaded it, and an error in the client's source would point at
+/// this file.
+const CHUNK: &str = "=lua_eval";
+
 fn run_chunk(lua: &Lua, source: &str) -> Result<Option<String>, String> {
     // First, try `return <source>` so bare expressions yield a value.
     let as_expr = format!("return {source}");
-    if let Ok(v) = lua.load(&as_expr).eval::<mlua::Value>() {
+    if let Ok(v) = lua.load(&as_expr).set_name(CHUNK).eval::<mlua::Value>() {
         return Ok(Some(value_to_string(&v)));
     }
     // Fall back to running source as a chunk. Use call() so an
     // explicit `return` statement inside the chunk still propagates.
-    match lua.load(source).call::<mlua::MultiValue>(()) {
+    match lua
+        .load(source)
+        .set_name(CHUNK)
+        .call::<mlua::MultiValue>(())
+    {
         Ok(mv) => {
             let mut iter = mv.into_iter();
             match iter.next() {
@@ -371,6 +380,19 @@ mod tests {
         let r = state.eval("error('boom')").await;
         assert!(r.error.is_some());
         assert!(r.error.as_deref().unwrap().contains("boom"));
+        // Errors name the client's source and its line, not this file.
+        let r = state.eval("# heading\nprint(1)").await;
+        assert_eq!(
+            r.error.as_deref(),
+            Some("syntax error: lua_eval:1: unexpected symbol near '#'"),
+            "{r:?}"
+        );
+        let r = state.eval("local x = 1\nerror('boom')").await;
+        assert_eq!(
+            r.error.as_deref().map(|e| e.lines().next()),
+            Some(Some("runtime error: lua_eval:2: boom")),
+            "{r:?}"
+        );
     }
 
     // -- #[lua_methods] proc-macro round-trip -------------------------------
