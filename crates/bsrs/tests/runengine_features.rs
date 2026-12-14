@@ -4027,6 +4027,72 @@ async fn halt_skips_finalize_cleanup() {
     );
 }
 
+/// A soft motor whose first move never finishes, so a scan parks there; it
+/// keeps every target it was sent.
+struct ParkedOnce {
+    motor: Arc<bsrs::backends::soft::SoftMotor>,
+    targets: StdMutex<Vec<f64>>,
+    parked: StdMutex<Option<bsrs::core::status::StatusSetter>>,
+}
+
+impl bsrs::core::msg::NamedObj for ParkedOnce {
+    fn name(&self) -> &str {
+        "m"
+    }
+}
+
+#[async_trait::async_trait]
+impl bsrs::core::msg::MovableObj for ParkedOnce {
+    async fn set_dyn(&self, value: f64) -> bsrs::core::Status {
+        let first = {
+            let mut targets = self.targets.lock().unwrap();
+            targets.push(value);
+            targets.len() == 1
+        };
+        let moved = bsrs::core::msg::MovableObj::set_dyn(self.motor.as_ref(), value).await;
+        if !first {
+            return moved;
+        }
+        let (status, setter) = bsrs::core::Status::new();
+        *self.parked.lock().unwrap() = Some(setter);
+        status
+    }
+}
+
+#[async_trait::async_trait]
+impl bsrs::core::msg::LocatableObj for ParkedOnce {
+    async fn locate_dyn(
+        &self,
+    ) -> Result<bsrs::core::msg::DynLocation, bsrs::core::error::BsrsError> {
+        bsrs::core::msg::LocatableObj::locate_dyn(self.motor.as_ref()).await
+    }
+}
+
+// An aborted rel_scan still puts its motor back where it started, as every
+// other relative plan does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_aborted_rel_scan_returns_its_motor_to_the_start() {
+    use bsrs::core::msg::LocatableObj;
+    let soft = Arc::new(bsrs::backends::soft::SoftMotor::new("m", Some(5.0)));
+    let motor = Arc::new(ParkedOnce {
+        motor: soft.clone(),
+        targets: StdMutex::new(Vec::new()),
+        parked: StdMutex::new(None),
+    });
+    let plan = bsrs::plans::rel_scan(
+        vec![SoftDetector::new("det") as Arc<dyn ReadableObj>],
+        motor.clone() as Arc<dyn LocatableObj>,
+        soft.clone() as Arc<dyn ReadableObj>,
+        -1.0,
+        1.0,
+        3,
+    );
+    let r = interrupt_running(plan, |re| re.abort("user abort")).await;
+    assert_eq!(r.exit_status, "abort", "{r:?}");
+    assert_eq!(*motor.targets.lock().unwrap(), [4.0, 5.0]);
+    assert_eq!(soft.locate_dyn().await.unwrap().readback, 5.0);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn abort_unwinds_nested_finalize_wrappers_innermost_first() {
     let log = Arc::new(StdMutex::new(Vec::new()));

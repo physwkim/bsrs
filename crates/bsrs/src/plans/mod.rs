@@ -1411,10 +1411,9 @@ pub fn list_scan_nd(
 /// `start`/`stop` are relative to the motor's setpoint, read once as the plan
 /// starts; a motor that cannot report it fails the run before it moves.
 ///
-/// After the scan's run closes, the motor is returned to that setpoint,
-/// mirroring bluesky's `reset_positions_decorator` on `rel_scan`
-/// (`plans.py:1591`). Like bsrs's other plan-level brackets, the reset
-/// runs on normal completion, not after an engine-side abort.
+/// The motor is returned to that setpoint however the scan ends, an abort
+/// included, as bluesky's `reset_positions_decorator` on `rel_scan`
+/// (`plans.py:1591`) does.
 pub fn rel_scan(
     detectors: Vec<Arc<dyn ReadableObj>>,
     motor: Arc<dyn LocatableObj>,
@@ -1425,8 +1424,6 @@ pub fn rel_scan(
 ) -> Plan {
     preprocessors::from_start_setpoints("rel_scan", vec![motor], move |starts| {
         let (motor, current) = starts[0].clone();
-        let motor: Arc<dyn MovableObj> = motor;
-        let reset_motor = motor.clone();
         let inner = scan_1d(
             detectors,
             motor,
@@ -1435,16 +1432,7 @@ pub fn rel_scan(
             current + stop,
             num,
         );
-        plan_box(async_stream::stream! {
-            let mut inner = inner;
-            while let Some(item) = futures::StreamExt::next(&mut inner).await {
-                // Internal Bare-only sub-plan: no `Respond` item to preserve.
-                let (PlanItem::Bare(m) | PlanItem::Respond(m, _)) = item;
-                yield m;
-            }
-            yield Msg::Set { obj: reset_motor, value: current, group: Some("reset".into()) };
-            yield Msg::Wait { group: "reset".into(), error_on_timeout: true, timeout: None };
-        })
+        preprocessors::reset_to(inner, &starts)
     })
 }
 
