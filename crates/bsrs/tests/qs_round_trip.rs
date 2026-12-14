@@ -560,6 +560,21 @@ async fn status_includes_bluesky_fields() {
     tokio::time::sleep(Duration::from_millis(300)).await;
 }
 
+/// Status says whether every registered device is simulated.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn status_says_whether_the_devices_are_simulated() {
+    let mut reg = Registry::new();
+    reg.register_readable("det1", SoftDetector::new("det1") as Arc<dyn ReadableObj>);
+    reg.register_positioner("m1", Arc::new(SoftMotor::new("m1", Some(0.0))));
+    let shutdown = spawn_server(reg);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let req = req_socket(shutdown.control_endpoint());
+    let r = rpc(&req, "status", json!({}));
+    assert_eq!(r["devices_simulated"], true, "{r}");
+    shutdown.shutdown();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_unknown_task_is_not_found() {
     let reg = Registry::new();

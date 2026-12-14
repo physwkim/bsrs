@@ -524,6 +524,46 @@ impl Registry {
         None
     }
 
+    /// Whether every registered device is simulated
+    /// ([`NamedObj::simulated`](crate::core::msg::NamedObj::simulated)).
+    /// A device registered only for its Lua methods cannot say, so it
+    /// counts as real.
+    pub fn devices_simulated(&self) -> bool {
+        fn all<T: crate::core::msg::NamedObj + ?Sized>(m: &HashMap<String, Arc<T>>) -> bool {
+            m.values().all(|o| o.simulated())
+        }
+        all(&self.readables)
+            && all(&self.movables)
+            && all(&self.locatables)
+            && all(&self.stoppables)
+            && all(&self.triggerables)
+            && all(&self.stageables)
+            && all(&self.flyables)
+            && all(&self.collectables)
+            && all(&self.monitorables)
+            && all(&self.preparables)
+            && all(&self.configurables)
+            && all(&self.pausables)
+            && self.lua_exposed.keys().all(|name| self.has_role(name))
+    }
+
+    /// Whether `name` is registered under any role, not only for its Lua
+    /// methods.
+    fn has_role(&self, name: &str) -> bool {
+        self.readables.contains_key(name)
+            || self.movables.contains_key(name)
+            || self.locatables.contains_key(name)
+            || self.stoppables.contains_key(name)
+            || self.triggerables.contains_key(name)
+            || self.stageables.contains_key(name)
+            || self.flyables.contains_key(name)
+            || self.collectables.contains_key(name)
+            || self.monitorables.contains_key(name)
+            || self.preparables.contains_key(name)
+            || self.configurables.contains_key(name)
+            || self.pausables.contains_key(name)
+    }
+
     /// All device names (union over all role registrations + lua-only
     /// devices). A device registered solely via
     /// `register_lua_methods` (no readable/movable/...) still appears
@@ -809,6 +849,50 @@ mod tests {
                 self.acquire_time.clone(),
             )]
         }
+    }
+
+    /// A device that does not say it is simulated.
+    struct Shutter;
+
+    impl crate::core::msg::NamedObj for Shutter {
+        fn name(&self) -> &str {
+            "shutter"
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl StoppableObj for Shutter {
+        async fn stop_dyn(&self, _success: bool) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    impl crate::core::LuaExposable for Shutter {
+        fn lua_methods() -> &'static [crate::core::LuaMethodEntry] {
+            &[]
+        }
+    }
+
+    // The devices are simulated only while every one says it is: a device
+    // that does not, or one known only by its Lua methods, is real.
+    #[test]
+    fn devices_are_simulated_only_when_every_one_says_so() {
+        use crate::backends::soft::{SoftDetector, SoftMotor};
+        let mut reg = Registry::new();
+        assert!(reg.devices_simulated(), "no devices: none is real");
+        let det = SoftDetector::new("det1");
+        reg.register_readable("det1", det.clone() as Arc<dyn ReadableObj>);
+        reg.register_monitorable("det1", det);
+        reg.register_positioner("m1", Arc::new(SoftMotor::new("m1", Some(0.0))));
+        assert!(reg.devices_simulated());
+
+        let mut real = reg.clone();
+        real.register_stoppable("shutter", Arc::new(Shutter));
+        assert!(!real.devices_simulated());
+
+        let mut lua_only = reg.clone();
+        lua_only.register_lua_methods("shutter", Arc::new(Shutter));
+        assert!(!lua_only.devices_simulated());
     }
 
     // The detector's exposure is a device of its own beside it, and setting

@@ -691,6 +691,13 @@ pub trait NamedObj: Send + Sync {
             "type": "Unknown",
         })
     }
+
+    /// Whether the device is simulated: it runs in this process and
+    /// reaches no control system. A device is taken as real unless it
+    /// says otherwise.
+    fn simulated(&self) -> bool {
+        false
+    }
 }
 
 /// Anything that can be `read()`.

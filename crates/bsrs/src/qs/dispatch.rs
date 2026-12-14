@@ -113,8 +113,8 @@ fn dispatch_admitted(
     match m {
         // -- info ---------------------------------------------------------
         // ping returns the full status dict (ref: manager.py:1888 calls _status_handler).
-        "ping" => status_response(&state, &queue, &engine, rt),
-        "status" => status_response(&state, &queue, &engine, rt),
+        "ping" => status_response(&registry, &state, &queue, &engine, rt),
+        "status" => status_response(&registry, &state, &queue, &engine, rt),
         "config_get" => json!({
             "success": true,
             "msg": "",
@@ -707,6 +707,7 @@ fn hash_key(k: &str) -> u64 {
 }
 
 fn status_response(
+    registry: &Registry,
     state: &Arc<StdMutex<EngineState>>,
     queue: &Arc<StdMutex<PlanQueue>>,
     engine: &Arc<Mutex<Option<Arc<RunEngine>>>>,
@@ -750,6 +751,8 @@ fn status_response(
         // A landed pause is no longer pending.
         "pause_pending": st.pause_pending && !paused_mid_run,
         "worker_background_tasks": st.worker_background_tasks,
+        // Every registered device is simulated; a bsrs extension.
+        "devices_simulated": registry.devices_simulated(),
         "queue_autostart_enabled": st.queue_autostart_enabled,
         "plan_queue_mode": st.queue_mode,
         "plan_queue_uid": q.queue_uid(),
