@@ -38,12 +38,14 @@
 //!   error. Code blocked in another Rust call (a motor move) sees it
 //!   only once the call returns.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex};
 
 use crate::engine::RunEngine;
 use crate::qs::{EvalResult, LuaEvaluator, Registry};
 use async_trait::async_trait;
 use mlua::Lua;
+use serde_json::Value;
 
 use tokio::sync::Mutex as TMutex;
 
@@ -140,6 +142,21 @@ impl Interrupt {
 
     fn running(&self) -> bool {
         *self.cell.borrow() != CellState::Idle
+    }
+}
+
+/// The run metadata of the cell holding the interpreter, set for each
+/// eval, so one cell's never reaches another's runs.
+pub(crate) struct CellMeta(HashMap<String, Value>);
+
+impl CellMeta {
+    /// `md` with the running cell's metadata over it; `md` alone outside a
+    /// daemon cell.
+    pub(crate) fn over(lua: &Lua, mut md: HashMap<String, Value>) -> HashMap<String, Value> {
+        if let Some(cell) = lua.app_data_ref::<CellMeta>() {
+            md.extend(cell.0.iter().map(|(k, v)| (k.clone(), v.clone())));
+        }
+        md
     }
 }
 
@@ -262,7 +279,7 @@ fn lock_recover<T>(m: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 #[async_trait]
 impl LuaEvaluator for ManagerLuaState {
-    async fn eval(&self, source: &str) -> EvalResult {
+    async fn eval_cell(&self, source: &str, meta: HashMap<String, Value>) -> EvalResult {
         // Lazy-build the Lua state if it doesn't exist yet. We need
         // to do this on the async side because we lock the engine
         // slot (a tokio mutex).
@@ -315,7 +332,9 @@ impl LuaEvaluator for ManagerLuaState {
                 }
             };
             let running = interrupt.enter();
+            lua_ref.set_app_data(CellMeta(meta));
             let r = eval_in(lua_ref, &src);
+            lua_ref.remove_app_data::<CellMeta>();
             if running.leave() {
                 interrupted(r)
             } else {
@@ -521,6 +540,76 @@ mod tests {
         assert!(r.error.is_none(), "{r:?}");
         assert!(r.return_value.is_none());
         assert_eq!(r.stdout, "hello\n42");
+    }
+
+    /// A cell that runs two plans, each opening one run.
+    const TWO_RUNS: &str = r#"
+local function one() coroutine.yield(msg.open_run({plan_name = "one"}))
+    coroutine.yield(msg.close_run("success")) end
+RE:run(plan(one))
+RE:run(plan(one))
+"#;
+
+    /// The `gate_token` of each start document `sink` caught.
+    async fn tokens(sink: &crate::callbacks::CapturingSink) -> Vec<Option<Value>> {
+        sink.snapshot()
+            .await
+            .iter()
+            .filter_map(|d| match d {
+                crate::event_model::Document::Start(s) => Some(s.extra.get("gate_token").cloned()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn engine_with(sink: &Arc<crate::callbacks::CapturingSink>) -> Arc<RunEngine> {
+        Arc::new(RunEngine::new(vec![
+            sink.clone() as Arc<dyn crate::engine::DocumentSink>
+        ]))
+    }
+
+    /// Every run a cell starts carries the cell's meta; the next cell's,
+    /// given none, carry none.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cells_meta_reaches_every_run_it_starts_and_no_later_cells() {
+        let (slot, state) = fresh_state();
+        let sink = Arc::new(crate::callbacks::CapturingSink::new());
+        *slot.lock().await = Some(engine_with(&sink));
+        let meta = HashMap::from([("gate_token".to_owned(), Value::from("T-1"))]);
+        let r = state.eval_cell(TWO_RUNS, meta).await;
+        assert!(r.error.is_none(), "{r:?}");
+        let r = state.eval(TWO_RUNS).await;
+        assert!(r.error.is_none(), "{r:?}");
+        let t1 = Some(Value::from("T-1"));
+        assert_eq!(tokens(&sink).await, [t1.clone(), t1, None, None]);
+    }
+
+    /// The cell's meta wins over md the cell gives a run itself; the rest
+    /// of that md stays.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cells_meta_wins_over_the_md_it_gives_its_own_run() {
+        let (slot, state) = fresh_state();
+        let sink = Arc::new(crate::callbacks::CapturingSink::new());
+        *slot.lock().await = Some(engine_with(&sink));
+        let src = r#"
+local function one() coroutine.yield(msg.open_run({plan_name = "one"}))
+    coroutine.yield(msg.close_run("success")) end
+RE:run_async_with(plan(one), {md = {gate_token = "mine", sample = "s1"}})
+"#;
+        let meta = HashMap::from([("gate_token".to_owned(), Value::from("T-1"))]);
+        let r = state.eval_cell(src, meta).await;
+        assert!(r.error.is_none(), "{r:?}");
+        let start = sink
+            .snapshot()
+            .await
+            .into_iter()
+            .find_map(|d| match d {
+                crate::event_model::Document::Start(s) => Some(s),
+                _ => None,
+            })
+            .expect("a start");
+        assert_eq!(start.extra["gate_token"], "T-1");
+        assert_eq!(start.extra["sample"], "s1");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

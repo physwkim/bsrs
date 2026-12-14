@@ -397,6 +397,10 @@ fn dispatch_admitted(
                     return err("lua_eval: missing string param 'source'");
                 }
             };
+            let meta = match cell_meta(req.params.get("meta")) {
+                Some(m) => m,
+                None => return err("lua_eval: 'meta' must be an object"),
+            };
             // Sanity-bound the input. A malicious or buggy client
             // sending tens of MB of Lua source would otherwise pin
             // daemon memory through the parse + spawn path.
@@ -426,7 +430,7 @@ fn dispatch_admitted(
                 // (mlua bug, OOM, etc.) doesn't leave the task
                 // stuck in `Running` forever.
                 use futures::FutureExt;
-                let result = match std::panic::AssertUnwindSafe(ev.eval(&src))
+                let result = match std::panic::AssertUnwindSafe(ev.eval_cell(&src, meta))
                     .catch_unwind()
                     .await
                 {
@@ -567,6 +571,17 @@ fn lua_source_for_function(name: &str, args: &Value, kwargs: &Value) -> String {
     format!("return {}({})", name, parts.join(","))
 }
 
+/// The run metadata a code request gives every run its cell starts, as a
+/// plan item's `meta`: empty when absent, `None` when not an object, which
+/// the request is refused for rather than its runs going out unmarked.
+fn cell_meta(meta: Option<&Value>) -> Option<std::collections::HashMap<String, Value>> {
+    match meta {
+        None | Some(Value::Null) => Some(Default::default()),
+        Some(Value::Object(m)) => Some(m.iter().map(|(k, v)| (k.clone(), v.clone())).collect()),
+        Some(_) => None,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn function_execute(
     rt: &tokio::runtime::Handle,
@@ -598,6 +613,10 @@ fn function_execute(
         .get("kwargs")
         .cloned()
         .unwrap_or(Value::Object(Default::default()));
+    let meta = match cell_meta(item.get("meta")) {
+        Some(m) => m,
+        None => return err("function_execute: item.meta must be an object"),
+    };
     let run_in_background = params
         .get("run_in_background")
         .and_then(|v| v.as_bool())
@@ -632,7 +651,7 @@ fn function_execute(
     state.lock().unwrap().worker_background_tasks += 1;
     rt.spawn(async move {
         use futures::FutureExt;
-        let result = match std::panic::AssertUnwindSafe(ev.eval(&src))
+        let result = match std::panic::AssertUnwindSafe(ev.eval_cell(&src, meta))
             .catch_unwind()
             .await
         {

@@ -1609,7 +1609,11 @@ struct MockEval;
 
 #[async_trait::async_trait]
 impl bsrs::qs::LuaEvaluator for MockEval {
-    async fn eval(&self, source: &str) -> bsrs::qs::EvalResult {
+    async fn eval_cell(
+        &self,
+        source: &str,
+        _meta: std::collections::HashMap<String, Value>,
+    ) -> bsrs::qs::EvalResult {
         let ms: u64 = source
             .split_whitespace()
             .next()
@@ -1683,6 +1687,86 @@ async fn lua_eval_async_returns_task_uid_and_completes() {
     assert_eq!(r["result"]["success"], true);
     assert_eq!(r["result"]["stdout"], "echo: 0");
     assert_eq!(r["result"]["return_value"], "nil");
+
+    shutdown.shutdown();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+}
+
+/// Keeps the meta each cell was given.
+#[derive(Default)]
+struct MetaEval(std::sync::Mutex<Vec<std::collections::HashMap<String, Value>>>);
+
+#[async_trait::async_trait]
+impl bsrs::qs::LuaEvaluator for MetaEval {
+    async fn eval_cell(
+        &self,
+        _source: &str,
+        meta: std::collections::HashMap<String, Value>,
+    ) -> bsrs::qs::EvalResult {
+        self.0.lock().unwrap().push(meta);
+        bsrs::qs::EvalResult {
+            stdout: String::new(),
+            return_value: None,
+            error: None,
+        }
+    }
+
+    fn running(&self) -> bool {
+        false
+    }
+
+    fn interrupt(&self) -> bool {
+        false
+    }
+}
+
+/// `lua_eval`'s `meta` and `function_execute`'s `item.meta` reach the cell
+/// as given; one that is not an object is refused, no cell run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn code_requests_hand_their_meta_to_the_cell() {
+    let ev = Arc::new(MetaEval::default());
+    let shutdown = spawn_server_with_eval(Registry::new(), ev.clone());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let req = req_socket(shutdown.control_endpoint());
+    let meta = json!({"gate_token": "T-1", "gate_req": "R-1"});
+
+    let r = rpc(&req, "lua_eval", json!({"source": "1", "meta": meta}));
+    assert_eq!(r["success"], true, "{r}");
+    let r = rpc(&req, "lua_eval", json!({"source": "1"}));
+    assert_eq!(r["success"], true, "{r}");
+    let item = json!({"item_type": "function", "name": "f", "meta": meta});
+    let r = rpc(&req, "function_execute", json!({"item": item}));
+    assert_eq!(r["success"], true, "{r}");
+    for refused in [
+        rpc(&req, "lua_eval", json!({"source": "1", "meta": "T-1"})),
+        rpc(
+            &req,
+            "function_execute",
+            json!({"item": {"name": "f", "meta": [1]}}),
+        ),
+    ] {
+        assert_eq!(refused["success"], false, "{refused}");
+        assert!(
+            refused["msg"].as_str().unwrap().contains("meta"),
+            "{refused}"
+        );
+    }
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while ev.0.lock().unwrap().len() < 3 {
+        assert!(std::time::Instant::now() < deadline, "cells did not run");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let given: Vec<Value> =
+        ev.0.lock()
+            .unwrap()
+            .iter()
+            .map(|m| Value::Object(m.clone().into_iter().collect()))
+            .collect();
+    assert_eq!(given.len(), 3);
+    assert!(given.contains(&meta), "{given:?}");
+    assert!(given.contains(&json!({})), "{given:?}");
+    assert_eq!(given.iter().filter(|g| **g == meta).count(), 2, "{given:?}");
 
     shutdown.shutdown();
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -1774,7 +1858,11 @@ struct PanickingEval;
 
 #[async_trait::async_trait]
 impl bsrs::qs::LuaEvaluator for PanickingEval {
-    async fn eval(&self, _source: &str) -> bsrs::qs::EvalResult {
+    async fn eval_cell(
+        &self,
+        _source: &str,
+        _meta: std::collections::HashMap<String, Value>,
+    ) -> bsrs::qs::EvalResult {
         panic!("synthetic eval panic");
     }
 
@@ -1830,6 +1918,87 @@ async fn poll(req: &Socket, method: &str, params: Value, done: impl Fn(&Value) -
 async fn open_environment(req: &Socket) {
     rpc(req, "environment_open", json!({}));
     poll(req, "status", json!({}), |s| s["manager_state"] == "idle").await;
+}
+
+/// Keeps the start document of every run in each environment it opens.
+#[cfg(feature = "host")]
+struct CatchStarts(Arc<std::sync::Mutex<Vec<Value>>>);
+
+#[cfg(feature = "host")]
+#[async_trait::async_trait]
+impl bsrs::qs::EnvironmentHook for CatchStarts {
+    async fn environment_opened(
+        &self,
+        re: &Arc<bsrs::engine::RunEngine>,
+    ) -> bsrs::core::Result<()> {
+        let starts = self.0.clone();
+        re.subscribe(Arc::new(move |d: &bsrs::event_model::Document| {
+            if let bsrs::event_model::Document::Start(s) = d {
+                starts
+                    .lock()
+                    .unwrap()
+                    .push(serde_json::to_value(s).unwrap());
+            }
+        }));
+        Ok(())
+    }
+}
+
+/// A `lua_eval` cell's `meta` lands in the start document of every run the
+/// cell opens, over the wire and through the daemon's interpreter.
+#[cfg(feature = "host")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lua_eval_cells_meta_lands_in_each_of_its_runs() {
+    let starts = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let reg = Registry::new();
+    let engine_slot = Arc::new(tokio::sync::Mutex::new(None));
+    let ev = Arc::new(bsrs::host::manager_lua::ManagerLuaState::new(
+        engine_slot.clone(),
+        Arc::new(reg.clone()),
+    ));
+    let server = Server::builder()
+        .control_address("tcp://127.0.0.1:*")
+        .document_address("tcp://127.0.0.1:*")
+        .registry(reg)
+        .engine_slot(engine_slot)
+        .lua_evaluator(ev)
+        .environment_hook(Arc::new(CatchStarts(starts.clone())))
+        .build()
+        .expect("server build");
+    let shutdown = server.shutdown_handle();
+    tokio::spawn(async move {
+        let _ = server.run_async().await;
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let req = req_socket(shutdown.control_endpoint());
+    open_environment(&req).await;
+
+    let source = r#"
+local function one() coroutine.yield(msg.open_run({plan_name = "one"}))
+    coroutine.yield(msg.close_run("success")) end
+RE:run(plan(one))
+RE:run(plan(one))
+"#;
+    let meta = json!({"gate_token": "T-1", "gate_req": "R-1"});
+    let r = rpc(&req, "lua_eval", json!({"source": source, "meta": meta}));
+    assert_eq!(r["success"], true, "{r}");
+    let uid = r["task_uid"].clone();
+    let done = poll(&req, "task_result", json!({"task_uid": uid}), |r| {
+        r["status"] == "completed"
+    })
+    .await;
+    assert_eq!(done["result"]["success"], true, "{done}");
+
+    let starts = starts.lock().unwrap().clone();
+    assert_eq!(starts.len(), 2, "{starts:?}");
+    for s in &starts {
+        assert_eq!(
+            (&s["gate_token"], &s["gate_req"]),
+            (&meta["gate_token"], &meta["gate_req"])
+        );
+    }
+    shutdown.shutdown();
+    tokio::time::sleep(Duration::from_millis(300)).await;
 }
 
 /// `kernel_interrupt` stops the `lua_eval` running in the interpreter, only

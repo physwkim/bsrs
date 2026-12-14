@@ -46,7 +46,7 @@ use crate::core::reading::ReadingValue;
 #[cfg(feature = "ca")]
 use crate::devices::SignalRW;
 use crate::engine::{DocumentSink, RunEngine};
-use crate::host::manager_lua::{Interrupt, INTERRUPTED};
+use crate::host::manager_lua::{CellMeta, Interrupt, INTERRUPTED};
 #[cfg(feature = "ca")]
 use crate::host::motor_move::pv_signal;
 use mlua::{Lua, ThreadStatus, UserData, UserDataMethods, Value as LuaValue, Variadic};
@@ -642,7 +642,11 @@ impl UserData for LuaRunEngine {
                     coroutine_to_plan(lua, thread, args, re.clone())
                 }
             };
-            run_plan(lua, &re, re.run_async(plan))
+            let opts = crate::engine::RunOptions {
+                md: CellMeta::over(lua, HashMap::new()),
+                subs: Vec::new(),
+            };
+            run_plan(lua, &re, re.run_async_with(plan, opts))
         });
         methods.add_method("pause", |_, this, deferred: Option<bool>| {
             this.re.pause(deferred.unwrap_or(false));
@@ -1062,7 +1066,10 @@ impl UserData for LuaRunEngine {
                     }
                     Err(e) => return Err(e),
                 }
-                let opts = crate::engine::RunOptions { md, subs };
+                let opts = crate::engine::RunOptions {
+                    md: CellMeta::over(lua, md),
+                    subs,
+                };
                 run_plan(lua, &re, re.run_async_with(plan, opts))
             },
         );
