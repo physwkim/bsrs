@@ -313,40 +313,100 @@ where
 /// Lazy capture means the base reflects the motor's position at the moment it is
 /// first moved, and a listed motor the plan never sets is never located. After
 /// the inner plan, no automatic restore; pair with `reset_positions_wrapper`.
+/// A motor that cannot report its setpoint fails the run before that `Set`.
 pub fn relative_set_wrapper(inner: Plan, motors: Vec<Arc<dyn LocatableObj>>) -> Plan {
+    offset_sets(inner, motors.into_iter().map(|m| (m, None)).collect())
+}
+
+/// A motor and the setpoint a relative plan started it from.
+pub(crate) type Start = (Arc<dyn LocatableObj>, f64);
+
+/// Each listed motor with its start: read already, or `None` to be read at
+/// the motor's first `Set`.
+type Starts = Vec<(Arc<dyn LocatableObj>, Option<f64>)>;
+
+/// The one position read a relative plan bases a motor on: its setpoint, as
+/// bluesky stashes `location["setpoint"]` (preprocessors.py:1061). `Err` is
+/// the reason the plan fails before that motor moves; there is no default.
+pub(crate) async fn start_setpoint(plan: &str, motor: &dyn LocatableObj) -> Result<f64, String> {
+    motor
+        .locate_dyn()
+        .await
+        .map(|at| at.setpoint)
+        .map_err(|e| format!("{plan}({}): locate failed: {e}", motor.name()))
+}
+
+/// Read every motor's start setpoint, all before anything moves, then run
+/// the plan `build` makes from them, in `motors`' order. The first motor
+/// that cannot report its setpoint fails the run there, so nothing moves.
+pub(crate) fn from_start_setpoints<F>(
+    plan: &'static str,
+    motors: Vec<Arc<dyn LocatableObj>>,
+    build: F,
+) -> Plan
+where
+    F: FnOnce(Vec<Start>) -> Plan + Send + 'static,
+{
     plan_items(async_stream::stream! {
-        // Motors eligible for relative rewriting, indexed by name.
-        let by_name: HashMap<String, Arc<dyn LocatableObj>> =
-            motors.iter().map(|m| (m.name().to_string(), m.clone())).collect();
-        // Per-motor base setpoints, filled lazily at each motor's first `Set`.
-        let mut bases: HashMap<String, f64> = HashMap::new();
+        let mut starts = Vec::with_capacity(motors.len());
+        for motor in motors {
+            match start_setpoint(plan, motor.as_ref()).await {
+                Ok(at) => starts.push((motor, at)),
+                Err(why) => {
+                    yield PlanItem::from(Msg::Fail(why));
+                    return;
+                }
+            }
+        }
+        let mut inner = build(starts);
+        while let Some(item) = inner.next().await {
+            yield item;
+        }
+    })
+}
+
+/// [`relative_set_wrapper`] over starts already read.
+pub(crate) fn offset_from(inner: Plan, starts: &[Start]) -> Plan {
+    offset_sets(inner, known(starts))
+}
+
+/// [`reset_positions_wrapper`] restoring to starts already read.
+pub(crate) fn reset_to(inner: Plan, starts: &[Start]) -> Plan {
+    restore_moved(inner, known(starts))
+}
+
+fn known(starts: &[Start]) -> Starts {
+    starts
+        .iter()
+        .map(|(m, at)| (m.clone(), Some(*at)))
+        .collect()
+}
+
+/// Offset every `Set` of a listed motor by that motor's start.
+fn offset_sets(inner: Plan, motors: Starts) -> Plan {
+    plan_items(async_stream::stream! {
+        let mut starts: HashMap<String, (Arc<dyn LocatableObj>, Option<f64>)> =
+            motors.into_iter().map(|(m, at)| (m.name().to_string(), (m, at))).collect();
         let mut inner = inner;
         while let Some(item) = inner.next().await {
-            // Compute the bias for an eligible-motor `Set` (lazily locating on
-            // first touch); everything else — including any `Respond` item —
-            // passes through with its channel intact.
-            let bias = match item.msg() {
-                Msg::Set { obj, .. } if by_name.contains_key(obj.name()) => {
-                    let name = obj.name().to_string();
-                    let base = match bases.get(&name) {
-                        Some(b) => *b,
-                        None => {
-                            let b = by_name
-                                .get(&name)
-                                .expect("guard ensures the motor is eligible")
-                                .locate_dyn()
-                                .await
-                                .map(|loc| loc.setpoint)
-                                .unwrap_or(0.0);
-                            bases.insert(name, b);
-                            b
-                        }
-                    };
-                    Some(base)
-                }
+            let listed = match item.msg() {
+                Msg::Set { obj, .. } => starts.get_mut(obj.name()),
                 _ => None,
             };
-            let item = match bias {
+            let base = match listed {
+                None => None,
+                Some((_, Some(at))) => Some(*at),
+                Some((motor, at @ None)) => {
+                    match start_setpoint("relative_set_wrapper", motor.as_ref()).await {
+                        Ok(read) => Some(*at.insert(read)),
+                        Err(why) => {
+                            yield PlanItem::from(Msg::Fail(why));
+                            return;
+                        }
+                    }
+                }
+            };
+            let item = match base {
                 Some(base) => item.map_msg(|m| match m {
                     Msg::Set { obj, value, group } => Msg::Set { obj, value: value + base, group },
                     other => other,
@@ -570,31 +630,45 @@ type MovedPositions = Vec<(Arc<dyn crate::core::msg::MovableObj>, f64)>;
 /// aborted plan still restores what it moved. Eager capture at wrapper entry
 /// diverged twice: it restored *every* listed motor even if the plan never
 /// moved it, and it snapshotted at entry rather than at the moment of first
-/// motion.
+/// motion. A motor that cannot report its setpoint fails the run before that
+/// `Set`, rather than moving with nowhere to return to.
 pub fn reset_positions_wrapper(inner: Plan, motors: Vec<Arc<dyn LocatableObj>>) -> Plan {
-    // Positions to restore, captured lazily at first `Set`, in first-moved
-    // order; shared with the reset plan, which reads them once `inner` ends.
+    restore_moved(inner, motors.into_iter().map(|m| (m, None)).collect())
+}
+
+/// Put every listed motor the plan moved back to its start, in first-moved
+/// order, however the plan ends. A start still to be read is read at the
+/// motor's first `Set`; if it cannot be, the run fails before that `Set`.
+fn restore_moved(inner: Plan, motors: Starts) -> Plan {
+    // Positions to restore, in first-moved order; shared with the reset
+    // plan, which reads them once `inner` ends.
     let initial: Arc<Mutex<MovedPositions>> = Arc::new(Mutex::new(Vec::new()));
     let captured = initial.clone();
     let watched = plan_items(async_stream::stream! {
-        let by_name: HashMap<String, Arc<dyn LocatableObj>> =
-            motors.iter().map(|m| (m.name().to_string(), m.clone())).collect();
-        // `seen` gates the one-shot capture per eligible motor.
-        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        // Listed motors not yet moved; each leaves at its first `Set`.
+        let mut unmoved: HashMap<String, (Arc<dyn LocatableObj>, Option<f64>)> =
+            motors.into_iter().map(|(m, at)| (m.name().to_string(), (m, at))).collect();
         let mut inner = inner;
         while let Some(item) = inner.next().await {
-            if let Msg::Set { obj, .. } = item.msg() {
-                if by_name.contains_key(obj.name()) && seen.insert(obj.name().to_string()) {
-                    let motor = by_name
-                        .get(obj.name())
-                        .expect("guard ensures the motor is eligible");
-                    if let Ok(loc) = motor.locate_dyn().await {
-                        captured.lock().unwrap().push((
-                            motor.clone() as Arc<dyn crate::core::msg::MovableObj>,
-                            loc.setpoint,
-                        ));
-                    }
-                }
+            let first = match item.msg() {
+                Msg::Set { obj, .. } => unmoved.remove(obj.name()),
+                _ => None,
+            };
+            if let Some((motor, at)) = first {
+                let at = match at {
+                    Some(at) => at,
+                    None => match start_setpoint("reset_positions_wrapper", motor.as_ref()).await {
+                        Ok(at) => at,
+                        Err(why) => {
+                            yield PlanItem::from(Msg::Fail(why));
+                            return;
+                        }
+                    },
+                };
+                captured
+                    .lock()
+                    .unwrap()
+                    .push((motor as Arc<dyn crate::core::msg::MovableObj>, at));
             }
             yield item;
         }

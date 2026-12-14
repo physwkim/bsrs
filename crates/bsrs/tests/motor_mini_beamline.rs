@@ -79,9 +79,8 @@ async fn rel_scan_reads_the_hinted_motor_and_returns_it() {
     let re = RunEngine::new(vec![sink.clone() as Arc<dyn DocumentSink>]);
     let plan = bsrs::plans::rel_scan(
         vec![det as Arc<dyn ReadableObj>],
-        m.clone() as Arc<dyn MovableObj>,
+        m.clone() as Arc<dyn LocatableObj>,
         m.clone() as Arc<dyn ReadableObj>,
-        here,
         -0.5,
         0.5,
         3,

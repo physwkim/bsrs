@@ -712,34 +712,14 @@ impl Registry {
     pub fn register_plan_rel_scan(&mut self, name: impl Into<String>) {
         let factory: PlanFactory = Arc::new(|reg, args| {
             let scan = parse_scan_args("rel_scan", args)?;
-            let (detectors, motor, reader) = scan.devices(reg)?;
-            let locator = reg
+            let (detectors, _, reader) = scan.devices(reg)?;
+            let motor = reg
                 .locatable(&scan.motor)
                 .ok_or_else(|| format!("rel_scan: {} cannot report its position", scan.motor))?
                 .clone();
-            let ScanArgs {
-                start, stop, num, ..
-            } = scan;
-            Ok(crate::core::plan_box(async_stream::stream! {
-                let current = match locator.locate_dyn().await {
-                    Ok(at) => at.setpoint,
-                    Err(e) => {
-                        yield crate::core::msg::Msg::Fail(format!(
-                            "rel_scan({}): locate failed: {e}",
-                            locator.name()
-                        ));
-                        return;
-                    }
-                };
-                let mut inner =
-                    crate::plans::rel_scan(detectors, motor, reader, current, start, stop, num);
-                while let Some(item) = futures::StreamExt::next(&mut inner).await {
-                    // rel_scan yields only Bare items.
-                    let (crate::core::PlanItem::Bare(m) | crate::core::PlanItem::Respond(m, _)) =
-                        item;
-                    yield m;
-                }
-            }))
+            Ok(crate::plans::rel_scan(
+                detectors, motor, reader, scan.start, scan.stop, scan.num,
+            ))
         });
         let meta = scan_meta(
             "Step one motor through `num` evenly spaced points from `start` to `stop`, \

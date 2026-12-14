@@ -2956,25 +2956,15 @@ fn register_bp(lua: &Lua) -> mlua::Result<()> {
         lua.create_function(
             |_, (dt, mu, start, stop, num): (mlua::Table, mlua::AnyUserData, f64, f64, usize)| {
                 let d = mu.borrow::<LuaDevice>()?;
-                let mv = d.movable.clone().ok_or_else(|| {
-                    mlua::Error::RuntimeError(format!("{} is not movable", d.name))
-                })?;
                 let rd = d.readable.clone().ok_or_else(|| {
                     mlua::Error::RuntimeError(format!("{} is not readable", d.name))
                 })?;
                 let lo = d.locatable.clone().ok_or_else(|| {
                     mlua::Error::RuntimeError(format!("{} is not locatable", d.name))
                 })?;
-                // Fetch current readback so rel_scan can compute the
-                // absolute window. Lua callbacks run from the sync REPL
-                // thread, so block_on is safe here.
-                let current = crate::core::runtime::bsrs_runtime()
-                    .block_on(lo.locate_dyn())
-                    .map(|l| l.readback)
-                    .unwrap_or(0.0);
                 Ok(wrap_prebuilt(
                     format!("rel_scan(n={num})"),
-                    crate::plans::rel_scan(dets(&dt)?, mv, rd, current, start, stop, num),
+                    crate::plans::rel_scan(dets(&dt)?, lo, rd, start, stop, num),
                 ))
             },
         )?,
