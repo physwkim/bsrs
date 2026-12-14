@@ -10,8 +10,10 @@
 #![cfg(feature = "cli")]
 
 use std::io::{Read, Write};
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -32,27 +34,33 @@ fn bsrs_bin() -> std::path::PathBuf {
     std::path::PathBuf::from(env!("CARGO_BIN_EXE_bsrs"))
 }
 
+/// A directory `/tmp/bsrs-cli-it-XXXXXX` for the files the harness makes for
+/// its daemons: sockets, checkpoint journals, default `RE.md` files. It goes,
+/// whole, with the last daemon holding it, a panicking test's included.
+fn scratch_dir() -> Arc<tempfile::TempDir> {
+    Arc::new(
+        tempfile::Builder::new()
+            .prefix("bsrs-cli-it-")
+            .tempdir_in("/tmp")
+            .expect("scratch dir"),
+    )
+}
+
 struct Manager {
     child: Child,
     control: String,
     checkpoints: String,
-    /// Its default `RE.md` file, removed with it; `None` when the test named
-    /// one with `--metadata`.
-    metadata: Option<std::path::PathBuf>,
+    /// Its default `RE.md` file; `None` when the test named one with
+    /// `--metadata`.
+    metadata: Option<PathBuf>,
+    /// Holds every file above; dropped after the daemon is killed.
+    dir: Arc<tempfile::TempDir>,
 }
 
 impl Drop for Manager {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        // Also clean up the IPC socket + checkpoint files we used.
-        if let Some(p) = self.control.strip_prefix("ipc://") {
-            let _ = std::fs::remove_file(p);
-        }
-        let _ = std::fs::remove_file(&self.checkpoints);
-        if let Some(md) = &self.metadata {
-            let _ = std::fs::remove_file(md);
-        }
     }
 }
 
@@ -66,25 +74,26 @@ fn spawn_manager_with(extra_args: &[&str], envs: &[(&str, &str)]) -> Manager {
 
 /// A manager keeping `RE.md` in `metadata`, which outlives it, or by default
 /// beside its own checkpoint journal, which goes with it.
-#[allow(clippy::zombie_processes)]
 fn spawn_manager_md(metadata: Option<&str>, extra_args: &[&str], envs: &[(&str, &str)]) -> Manager {
-    // The returned `Manager`'s Drop kills + waits the child, so this
-    // does not actually leak. The lint can't see across struct boundaries.
+    spawn_manager_in(&scratch_dir(), metadata, extra_args, envs)
+}
+
+/// A manager whose sockets and journal go in `dir`, beside those of any
+/// other manager there.
+fn spawn_manager_in(
+    dir: &Arc<tempfile::TempDir>,
+    metadata: Option<&str>,
+    extra_args: &[&str],
+    envs: &[(&str, &str)],
+) -> Manager {
     let id = rand_id();
-    let control = format!(
-        "ipc:///tmp/bsrs-cli-it-{}-{}-c.sock",
-        std::process::id(),
-        id
-    );
-    let documents = format!(
-        "ipc:///tmp/bsrs-cli-it-{}-{}-d.sock",
-        std::process::id(),
-        id
-    );
+    let file = |name: &str| dir.path().join(format!("{id}-{name}"));
+    let control = format!("ipc://{}", file("c.sock").display());
+    let documents = format!("ipc://{}", file("d.sock").display());
     // Isolate the checkpoint journal: without --checkpoints the daemon
     // reads/writes the user-global ~/.bsrs/checkpoints.jsonl, so tests
     // would both pollute real operator state and inherit its size.
-    let checkpoints = format!("/tmp/bsrs-cli-it-{}-{}-ckpt.jsonl", std::process::id(), id);
+    let checkpoints = file("ckpt.jsonl").display().to_string();
     let child = Command::new(bsrs_bin())
         .args([
             "qs-manager",
@@ -106,25 +115,62 @@ fn spawn_manager_md(metadata: Option<&str>, extra_args: &[&str], envs: &[(&str, 
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn bsrs qs-manager");
+    let manager = Manager {
+        metadata: metadata
+            .is_none()
+            .then(|| bsrs::engine::md_file::default_path(checkpoints.as_ref(), &control)),
+        child,
+        control,
+        checkpoints,
+        dir: dir.clone(),
+    };
     // Wait until the control socket file appears (server is listening).
-    let path = control.trim_start_matches("ipc://");
+    let socket = file("c.sock");
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline {
-        if std::path::Path::new(path).exists() {
+        if socket.exists() {
             sleep(Duration::from_millis(50));
-            let metadata = metadata
-                .is_none()
-                .then(|| bsrs::engine::md_file::default_path(checkpoints.as_ref(), &control));
-            return Manager {
-                child,
-                control,
-                checkpoints,
-                metadata,
-            };
+            return manager;
         }
         sleep(Duration::from_millis(20));
     }
-    panic!("manager did not bind {control} within 3s");
+    panic!("manager did not bind {} within 3s", manager.control);
+}
+
+// Every file the harness made for a daemon, both sockets included, goes
+// with it, when a test ends and when it panics.
+#[test]
+fn a_dropped_manager_leaves_no_files() {
+    let made = |m: &Manager| {
+        let dir = m.dir.path().to_path_buf();
+        for end in [&m.control, &m.checkpoints] {
+            assert!(end
+                .trim_start_matches("ipc://")
+                .starts_with(dir.to_str().unwrap()));
+        }
+        let names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        for end in ["-c.sock", "-d.sock"] {
+            assert!(names.iter().any(|n| n.ends_with(end)), "{names:?}");
+        }
+        dir
+    };
+    let m = spawn_manager();
+    let dir = made(&m);
+    drop(m);
+    assert!(!dir.exists(), "{} outlived its manager", dir.display());
+
+    let seen = std::sync::Mutex::new(None);
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let m = spawn_manager();
+        *seen.lock().unwrap() = Some(made(&m));
+        panic!("a test failing with its manager up");
+    }));
+    assert!(panicked.is_err());
+    let dir = seen.into_inner().unwrap().expect("the manager started");
+    assert!(!dir.exists(), "{} outlived a panic", dir.display());
 }
 
 fn run_client(addr: &str, args: &[&str]) -> (String, String, i32) {
@@ -405,8 +451,9 @@ fn a_restarted_manager_numbers_its_run_after_the_last() {
 /// scan_id alone.
 #[test]
 fn two_managers_on_one_host_keep_their_own_scan_id() {
-    let engine = spawn_manager();
-    let practice = spawn_manager();
+    let dir = scratch_dir();
+    let engine = spawn_manager_in(&dir, None, &[], &[]);
+    let practice = spawn_manager_in(&dir, None, &[], &[]);
     open_environment(&engine);
     assert_eq!(count_once(&engine.control), 1);
     assert_eq!(count_once(&engine.control), 2);
@@ -658,55 +705,11 @@ fn checkpoint_hook_records_on_run() {
     // - Run a `count` plan via the queue (which emits Checkpoints
     //   between iterations).
     // - Read the JSONL file; assert ≥1 record with our run's uid.
-    let id = rand_id();
-    let ckpt_path = format!(
-        "/tmp/bsrs-cli-it-{}-{}-checkpoints.jsonl",
-        std::process::id(),
-        id
-    );
-    let _ = std::fs::remove_file(&ckpt_path);
     let md_dir = tempfile::tempdir().unwrap();
     let md_path = md_dir.path().join("metadata.json").display().to_string();
-
-    let control = format!(
-        "ipc:///tmp/bsrs-cli-it-{}-{}-c.sock",
-        std::process::id(),
-        id
-    );
-    let documents = format!(
-        "ipc:///tmp/bsrs-cli-it-{}-{}-d.sock",
-        std::process::id(),
-        id
-    );
-    let mut child = Command::new(bsrs_bin())
-        .args([
-            "qs-manager",
-            "--control",
-            &control,
-            "--documents",
-            &documents,
-            "--soft-detectors",
-            "1",
-            "--soft-motors",
-            "1",
-            "--checkpoints",
-            &ckpt_path,
-            "--metadata",
-            &md_path,
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn bsrs qs-manager");
-    // Wait for bind.
-    let path = control.trim_start_matches("ipc://");
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < deadline {
-        if std::path::Path::new(path).exists() {
-            break;
-        }
-        sleep(Duration::from_millis(20));
-    }
+    let mut m = spawn_manager_md(Some(&md_path), &[], &[]);
+    let control = m.control.clone();
+    let ckpt_path = m.checkpoints.clone();
 
     // env_open then drive a Lua plan that yields explicit
     // Checkpoint Msgs (the canned `count` plan does not).
@@ -747,10 +750,9 @@ return tostring(RE:run(plan(ckpt_test)))
         }
     }
 
-    // Cleanup the daemon, allow the OS to flush.
-    let _ = child.kill();
-    let _ = child.wait();
-    let _ = std::fs::remove_file(path);
+    // Stop the daemon so its journal is complete; its files go with `m`.
+    let _ = m.child.kill();
+    let _ = m.child.wait();
 
     // Verify the JSONL file has at least one record.
     let text = std::fs::read_to_string(&ckpt_path)
@@ -765,6 +767,4 @@ return tostring(RE:run(plan(ckpt_test)))
         serde_json::from_str(lines.last().unwrap()).expect("last record JSON");
     assert!(last.get("timestamp_ns").is_some());
     assert!(last.get("bsrs_version").is_some());
-
-    let _ = std::fs::remove_file(&ckpt_path);
 }
