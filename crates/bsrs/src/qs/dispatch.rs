@@ -526,10 +526,15 @@ fn kernel_interrupt(
             "not allowed to interrupt running plan"
         });
     }
-    if flag("interrupt_task") {
-        ev.interrupt();
-    } else if ev.running() {
-        return refused("not allowed to interrupt running task");
+    if !flag("interrupt_task") {
+        return refused(if ev.running() {
+            "not allowed to interrupt running task"
+        } else {
+            "no running cell"
+        });
+    }
+    if !ev.interrupt() {
+        return refused("no running cell");
     }
     json!({"success": true, "msg": ""})
 }

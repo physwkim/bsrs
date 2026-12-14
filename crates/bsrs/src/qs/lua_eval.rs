@@ -27,7 +27,7 @@ pub trait LuaEvaluator: Send + Sync {
     fn running(&self) -> bool;
 
     /// Interrupt the eval running now, as ^C interrupts a kernel's cell: it
-    /// ends with an error. An eval waiting for the interpreter is not
-    /// touched. Returns whether one was running.
+    /// ends with an error, whatever it does after. An eval waiting for the
+    /// interpreter is not touched. Returns whether one was running.
     fn interrupt(&self) -> bool;
 }

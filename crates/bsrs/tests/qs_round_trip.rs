@@ -1855,9 +1855,7 @@ async fn kernel_interrupt_stops_the_running_lua_eval() {
         "{r}"
     );
     open_environment(&req).await;
-    // Nothing runs: an interrupt does nothing, and says so as bluesky does.
-    let r = rpc(&req, "kernel_interrupt", json!({"interrupt_task": true}));
-    assert_eq!(r["success"], true, "{r}");
+    assert_no_running_cell(&req);
 
     let r = rpc(
         &req,
@@ -1865,8 +1863,9 @@ async fn kernel_interrupt_stops_the_running_lua_eval() {
         json!({"source": "print('looping')\nwhile true do end"}),
     );
     let uid = r["task_uid"].as_str().expect("task_uid").to_owned();
+    // Until the cell starts, there is none to refuse for.
     let refused = poll(&req, "kernel_interrupt", json!({}), |r| {
-        r["success"] == false
+        !r["msg"].as_str().unwrap().contains("no running cell")
     })
     .await;
     assert!(
@@ -1894,8 +1893,23 @@ async fn kernel_interrupt_stops_the_running_lua_eval() {
     })
     .await;
     assert_eq!(r["result"]["return_value"], "2", "{r}");
+    assert_no_running_cell(&req);
     shutdown.shutdown();
     tokio::time::sleep(Duration::from_millis(300)).await;
+}
+
+/// With no cell running, an interrupt hits nothing and is refused, asked
+/// with `interrupt_task` or not.
+#[cfg(feature = "host")]
+fn assert_no_running_cell(req: &Socket) {
+    for params in [json!({"interrupt_task": true}), json!({})] {
+        let r = rpc(req, "kernel_interrupt", params);
+        assert_eq!(r["success"], false, "{r}");
+        assert!(
+            r["msg"].as_str().unwrap().contains("no running cell"),
+            "{r}"
+        );
+    }
 }
 
 /// A queue plan is not the interpreter's to interrupt.

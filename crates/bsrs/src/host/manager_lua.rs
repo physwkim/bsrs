@@ -37,7 +37,6 @@
 //!   plan run by `RE:run`, a motor move) sees it only once the call
 //!   returns.
 
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use crate::engine::RunEngine;
@@ -71,47 +70,64 @@ pub const INTERRUPT_CHECK: u32 = 10_000;
 /// The error an interrupted eval ends with.
 pub const INTERRUPTED: &str = "interrupted by kernel_interrupt";
 
-/// Which eval holds the interpreter and which one was interrupted, by
-/// generation: an interrupt reaches only the eval running when it was asked,
-/// as a later one has another generation.
+/// Where the interpreter's cell stands.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum CellState {
+    #[default]
+    Idle,
+    Running,
+    Interrupted,
+}
+
+/// The interpreter's cell, as an interrupt sees it. Only the eval holding
+/// the interpreter enters and leaves, so an interrupt reaches the cell
+/// running when it was asked and no later one. Interrupting and leaving
+/// are one lock apart: an interrupt either finds the cell, which then ends
+/// failed whatever it does after, or finds none.
 #[derive(Default)]
 struct Interrupt {
-    next: AtomicU64,
-    /// The running eval's generation; 0 while none runs.
-    running: AtomicU64,
-    interrupted: AtomicU64,
+    cell: StdMutex<CellState>,
 }
 
 impl Interrupt {
-    /// Mark an eval running until the guard drops. Called holding the
-    /// interpreter, so one eval at a time owns `running`.
+    /// Mark a cell running until the guard leaves or drops.
     fn enter(self: &Arc<Self>) -> Running {
-        let generation = self.next.fetch_add(1, Ordering::SeqCst) + 1;
-        self.running.store(generation, Ordering::SeqCst);
+        *lock_recover(&self.cell) = CellState::Running;
         Running(self.clone())
     }
 
+    /// Interrupt the running cell; whether there was one.
     fn interrupt(&self) -> bool {
-        let generation = self.running.load(Ordering::SeqCst);
-        if generation == 0 {
+        let mut cell = lock_recover(&self.cell);
+        if *cell == CellState::Idle {
             return false;
         }
-        self.interrupted.store(generation, Ordering::SeqCst);
+        *cell = CellState::Interrupted;
         true
     }
 
     fn hit(&self) -> bool {
-        let generation = self.running.load(Ordering::SeqCst);
-        generation != 0 && self.interrupted.load(Ordering::SeqCst) == generation
+        *lock_recover(&self.cell) == CellState::Interrupted
+    }
+
+    fn running(&self) -> bool {
+        *lock_recover(&self.cell) != CellState::Idle
     }
 }
 
-/// An eval holding the interpreter.
+/// A cell holding the interpreter.
 struct Running(Arc<Interrupt>);
+
+impl Running {
+    /// End the cell; whether it was interrupted.
+    fn leave(&self) -> bool {
+        std::mem::take(&mut *lock_recover(&self.0.cell)) == CellState::Interrupted
+    }
+}
 
 impl Drop for Running {
     fn drop(&mut self) {
-        self.0.running.store(0, Ordering::SeqCst);
+        self.leave();
     }
 }
 
@@ -256,7 +272,6 @@ impl LuaEvaluator for ManagerLuaState {
         let src = source.to_string();
         tokio::task::spawn_blocking(move || {
             let mut g = lock_recover(&lua);
-            let _running = interrupt.enter();
             let lua_ref = match g.as_mut() {
                 Some(l) => l,
                 None => {
@@ -270,7 +285,13 @@ impl LuaEvaluator for ManagerLuaState {
                     };
                 }
             };
-            eval_in(lua_ref, &src)
+            let running = interrupt.enter();
+            let r = eval_in(lua_ref, &src);
+            if running.leave() {
+                interrupted(r)
+            } else {
+                r
+            }
         })
         .await
         .unwrap_or_else(|e| EvalResult {
@@ -281,12 +302,24 @@ impl LuaEvaluator for ManagerLuaState {
     }
 
     fn running(&self) -> bool {
-        self.interrupt.running.load(Ordering::SeqCst) != 0
+        self.interrupt.running()
     }
 
     fn interrupt(&self) -> bool {
         self.interrupt.interrupt()
     }
+}
+
+/// An interrupted cell ends failed, with the interrupt's error unless its
+/// own error already is it.
+fn interrupted(mut r: EvalResult) -> EvalResult {
+    r.return_value = None;
+    r.error = Some(match r.error.take() {
+        Some(e) if e.contains(INTERRUPTED) => e,
+        Some(e) => format!("{INTERRUPTED}\n{e}"),
+        None => INTERRUPTED.to_string(),
+    });
+    r
 }
 
 /// Capture stdout + return value of evaluating `source` in `lua`.
@@ -548,6 +581,18 @@ mod tests {
         assert!(!state.interrupt(), "nothing runs between evals");
         let r = state.eval("1 + 1").await;
         assert_eq!(r.return_value.as_deref(), Some("2"), "{r:?}");
+    }
+
+    /// A cell interrupted inside a Rust call fails though it runs no Lua
+    /// check before it ends, so the interrupt that found it holds.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_interrupt_fails_a_cell_that_ends_before_the_next_check() {
+        let state = running_state().await;
+        let blocked = spawn_running(&state, "os.execute('sleep 0.5'); done = true").await;
+        assert!(state.interrupt());
+        let r = blocked.await.unwrap();
+        assert_eq!(r.error.as_deref(), Some(INTERRUPTED), "{r:?}");
+        assert!(!state.interrupt(), "the cell has ended");
     }
 
     /// A coroutine the eval starts is interrupted with it.
