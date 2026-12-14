@@ -66,6 +66,19 @@ pub enum EngineRunState {
     Halting,
 }
 
+impl EngineRunState {
+    /// The name bluesky's `RE.state` gives it.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Running => "running",
+            Self::Paused => "paused",
+            Self::Aborting => "aborting",
+            Self::Halting => "halting",
+        }
+    }
+}
+
 /// Document callback signature for [`RunEngine::subscribe`].
 ///
 /// Callbacks are invoked synchronously in `broadcast` order (after static

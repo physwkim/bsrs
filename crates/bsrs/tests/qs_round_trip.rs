@@ -545,7 +545,6 @@ async fn status_includes_bluesky_fields() {
         "items_in_history",
         "plans_run",
         "plans_failed",
-        "re_state",
         "worker_environment_exists",
         "queue_stop_pending",
         "queue_autostart_enabled",
@@ -555,6 +554,8 @@ async fn status_includes_bluesky_fields() {
     ] {
         assert!(!r[k].is_null(), "status missing field: {k} (got {r})");
     }
+    // bluesky-queueserver's RE state is `None` with no worker environment.
+    assert_eq!(r.get("re_state"), Some(&Value::Null), "{r}");
     shutdown.shutdown();
     tokio::time::sleep(Duration::from_millis(300)).await;
 }
@@ -2150,9 +2151,20 @@ async fn status_reports_paused_while_engine_paused() {
         "queue_item_add",
         json!({"item": {"name": "pausable_loop", "args": []}}),
     );
+    let r = rpc(&req, "status", json!({}));
+    assert_eq!(
+        r["re_state"], "idle",
+        "an open environment, nothing run: {r}"
+    );
     rpc(&req, "queue_start", json!({}));
-    let r = poll_status(&req, |s| s["manager_state"] == "executing_queue").await;
-    assert_eq!(r["manager_state"], "executing_queue", "{r}");
+    // The manager's state and the RE's each in its own field, as bluesky
+    // reports them.
+    let r = poll_status(&req, |s| s["re_state"] == "running").await;
+    assert_eq!(
+        (&r["manager_state"], &r["re_state"]),
+        (&json!("executing_queue"), &json!("running")),
+        "{r}"
+    );
 
     // Deferred pause lands at the next Checkpoint; status must surface it.
     let r = rpc(&req, "re_pause", json!({"option": "deferred"}));
@@ -2178,6 +2190,7 @@ async fn status_reports_paused_while_engine_paused() {
     rpc(&req, "re_stop", json!({}));
     let r = poll_status(&req, |s| s["manager_state"] == "idle").await;
     assert_eq!(r["manager_state"], "idle", "{r}");
+    assert_eq!(r["re_state"], "idle", "{r}");
 
     shutdown.shutdown();
     tokio::time::sleep(Duration::from_millis(300)).await;

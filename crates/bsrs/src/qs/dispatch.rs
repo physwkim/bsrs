@@ -713,13 +713,9 @@ fn status_response(
 ) -> Value {
     let q = queue.lock().unwrap();
     let st = state.lock().unwrap().clone();
-    let (env_exists, engine_paused) = {
-        let e_guard = rt.block_on(engine.lock());
-        let paused = e_guard
-            .as_ref()
-            .is_some_and(|re| re.state() == crate::engine::EngineRunState::Paused);
-        (e_guard.is_some(), paused)
-    };
+    let re = rt.block_on(engine.lock()).as_ref().map(|re| re.state());
+    let env_exists = re.is_some();
+    let engine_paused = re == Some(crate::engine::EngineRunState::Paused);
     // The engine owns pause truth: the manager-side `EState` stays
     // `ExecutingQueue` while `run_async` is parked at the pause gate, so
     // "paused" is derived live from the engine instead of duplicating the
@@ -729,13 +725,6 @@ fn status_response(
         EState::Paused.as_str()
     } else {
         st.state.map(|s| s.as_str()).unwrap_or("environment_closed")
-    };
-    let re_state = if paused_mid_run {
-        EState::Paused.as_str().to_string()
-    } else if env_exists {
-        st.state.map(|s| s.as_str()).unwrap_or("idle").to_string()
-    } else {
-        "null".to_string()
     };
     json!({
         "success": true,
@@ -751,7 +740,9 @@ fn status_response(
         "running_item_name": st.current_item.as_ref().map(|i| &i.name),
         "plans_run": st.plans_run,
         "plans_failed": st.plans_failed,
-        "re_state": re_state,
+        // The engine's own state, as bluesky-queueserver reports its RE's:
+        // `None` with no environment.
+        "re_state": re.map(|s| s.as_str()),
         "worker_environment_exists": env_exists,
         "worker_environment_state": if env_exists { "idle" } else { "closed" },
         "queue_stop_pending": st.queue_stop_pending,
