@@ -278,27 +278,44 @@ fn eval_in(lua: &Lua, source: &str) -> EvalResult {
 /// this file.
 const CHUNK: &str = "=lua_eval";
 
-fn run_chunk(lua: &Lua, source: &str) -> Result<Option<String>, String> {
-    // First, try `return <source>` so bare expressions yield a value.
+/// A cell compiled the way an interactive prompt reads it.
+pub enum Cell {
+    /// `return <source>` compiled: a bare expression, whose value the cell
+    /// gives.
+    Expression(mlua::Function),
+    /// The source as statements.
+    Statements(mlua::Function),
+}
+
+/// Compile `source` as `return <source>` when that compiles, else as
+/// statements. Only compiling picks the form, so the cell then runs once
+/// and an error it raises is its own. `name` is the chunk name errors
+/// carry.
+pub fn compile_cell(lua: &Lua, source: &str, name: &str) -> mlua::Result<Cell> {
     let as_expr = format!("return {source}");
-    if let Ok(v) = lua.load(&as_expr).set_name(CHUNK).eval::<mlua::Value>() {
-        return Ok(Some(value_to_string(&v)));
+    match lua.load(&as_expr).set_name(name).into_function() {
+        Ok(f) => Ok(Cell::Expression(f)),
+        Err(_) => lua
+            .load(source)
+            .set_name(name)
+            .into_function()
+            .map(Cell::Statements),
     }
-    // Fall back to running source as a chunk. Use call() so an
-    // explicit `return` statement inside the chunk still propagates.
-    match lua
-        .load(source)
-        .set_name(CHUNK)
-        .call::<mlua::MultiValue>(())
-    {
-        Ok(mv) => {
-            let mut iter = mv.into_iter();
-            match iter.next() {
-                Some(v) => Ok(Some(value_to_string(&v))),
-                None => Ok(None),
-            }
-        }
-        Err(e) => Err(format!("{e}")),
+}
+
+fn run_chunk(lua: &Lua, source: &str) -> Result<Option<String>, String> {
+    let cell = compile_cell(lua, source, CHUNK).map_err(|e| format!("{e}"))?;
+    match cell {
+        Cell::Expression(f) => f
+            .call::<mlua::Value>(())
+            .map(|v| Some(value_to_string(&v)))
+            .map_err(|e| format!("{e}")),
+        // call() so an explicit `return` inside the chunk still gives its
+        // value.
+        Cell::Statements(f) => f
+            .call::<mlua::MultiValue>(())
+            .map(|mv| mv.into_iter().next().map(|v| value_to_string(&v)))
+            .map_err(|e| format!("{e}")),
     }
 }
 
@@ -393,6 +410,24 @@ mod tests {
             Some(Some("runtime error: lua_eval:2: boom")),
             "{r:?}"
         );
+    }
+
+    /// A cell that compiles as an expression but fails when it runs runs
+    /// once, and its own error is the one reported.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cell_that_fails_as_it_runs_runs_once() {
+        let (slot, state) = fresh_state();
+        *slot.lock().await = Some(Arc::new(RunEngine::new(vec![])));
+        let _ = state
+            .eval("function f() print('ran'); error('boom') end")
+            .await;
+        let r = state.eval("f()").await;
+        assert_eq!(r.stdout, "ran", "{r:?}");
+        assert!(r.error.as_deref().unwrap().contains("boom"), "{r:?}");
+        // As a statement it would not compile; the expression's error stands.
+        let r = state.eval("print('ran') or error('boom')").await;
+        assert_eq!(r.stdout, "ran", "{r:?}");
+        assert!(r.error.as_deref().unwrap().contains("boom"), "{r:?}");
     }
 
     // -- #[lua_methods] proc-macro round-trip -------------------------------

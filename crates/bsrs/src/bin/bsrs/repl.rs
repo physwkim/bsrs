@@ -46,6 +46,7 @@ use reedline::{
 };
 
 use bsrs::host::lua_env::build_lua;
+use bsrs::host::manager_lua::{compile_cell, Cell};
 
 /// Curated completion tokens: bsrs's well-known Lua globals + namespaces,
 /// Lua keywords, and slash commands. Shared by the completer and its tests.
@@ -1008,23 +1009,21 @@ pub(crate) fn interactive_loop(lua: &mlua::Lua) -> i32 {
     0
 }
 
-/// Evaluate one complete input: try it as an expression first (so `1+1` prints
-/// `2`), then fall back to executing it as a statement.
+/// Evaluate one complete input: as an expression when it compiles as one
+/// (so `1+1` prints `2`), else as statements.
 fn eval_line(lua: &mlua::Lua, src: &str) {
-    let as_expr = format!("return {src}");
-    match lua.load(&as_expr).set_name("=stdin").eval::<mlua::Value>() {
-        Ok(v) => match v {
+    let ran = compile_cell(lua, src, "=stdin").and_then(|cell| match cell {
+        Cell::Expression(f) => f.call::<mlua::Value>(()).map(|v| match v {
             mlua::Value::Nil => {}
             mlua::Value::String(s) => {
                 println!("{}", s.to_str().map(|c| c.to_string()).unwrap_or_default())
             }
             other => println!("{other:?}"),
-        },
-        Err(_) => {
-            if let Err(e) = lua.load(src).set_name("=stdin").exec() {
-                eprintln!("error: {e}");
-            }
-        }
+        }),
+        Cell::Statements(f) => f.call::<()>(()),
+    });
+    if let Err(e) = ran {
+        eprintln!("error: {e}");
     }
 }
 
@@ -1360,6 +1359,18 @@ fn history_path() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An input that compiles as an expression but fails as it runs runs
+    /// once.
+    #[test]
+    fn a_line_that_fails_as_it_runs_runs_once() {
+        let lua = mlua::Lua::new();
+        lua.load("n = 0; function f() n = n + 1; error('boom') end")
+            .exec()
+            .unwrap();
+        eval_line(&lua, "f()");
+        assert_eq!(lua.globals().get::<i64>("n").unwrap(), 1);
+    }
 
     #[test]
     fn validator_flags_incomplete_blocks_but_not_errors() {
