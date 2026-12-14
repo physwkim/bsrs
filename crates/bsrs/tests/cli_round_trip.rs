@@ -342,6 +342,50 @@ fn count_once(control: &str) -> serde_json::Value {
     reply["re_metadata"]["scan_id"].clone()
 }
 
+/// The practice daemon serves `scan` and `rel_scan` from the queue, the motor
+/// typed `Movable`, and each item over the soft motor makes one run.
+#[test]
+fn a_practice_manager_runs_scan_and_rel_scan_items() {
+    let m = spawn_manager();
+    let rpc = |method: &str, params: serde_json::Value| -> serde_json::Value {
+        let (out, err, _) = run_client(&m.control, &["raw", method, &params.to_string()]);
+        serde_json::from_str(&out).unwrap_or_else(|_| panic!("{method}: {out}{err}"))
+    };
+    open_environment(&m);
+    let plans = rpc("plans_allowed", serde_json::json!({}));
+    for plan in ["scan", "rel_scan"] {
+        assert_eq!(
+            plans["plans_allowed"][plan]["parameters"][1]["annotation"]["type"], "Movable",
+            "{plans}"
+        );
+    }
+    let kwargs = serde_json::json!(
+        {"detectors": ["det1"], "motor": "m1", "start": -1, "stop": 1, "num": 3}
+    );
+    for (n, plan) in ["scan", "rel_scan"].into_iter().enumerate() {
+        let item =
+            serde_json::json!({"item": {"item_type": "plan", "name": plan, "kwargs": kwargs}});
+        let r = rpc("queue_item_execute", item);
+        assert_eq!(r["success"], true, "{plan}: {r}");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let item = loop {
+            let history = rpc("history_get", serde_json::json!({}));
+            if let Some(item) = history["items"].get(n) {
+                break item.clone();
+            }
+            assert!(Instant::now() < deadline, "{plan}: {history}");
+            sleep(Duration::from_millis(100));
+        };
+        assert_eq!(item["name"], plan, "{item}");
+        assert_eq!(item["result"]["exit_status"], "success", "{item}");
+        assert_eq!(
+            item["result"]["run_uids"].as_array().map(Vec::len),
+            Some(1),
+            "{item}"
+        );
+    }
+}
+
 /// A restarted daemon numbers its next run after its last one: RE.md, the
 /// scan_id in it included, comes back from `--metadata`.
 #[test]

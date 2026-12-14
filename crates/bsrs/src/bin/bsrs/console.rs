@@ -134,6 +134,8 @@ pub fn run(args: ConsoleArgs) -> i32 {
     }
     registry.register_plan_count("count");
     registry.register_plan_mv("mv");
+    registry.register_plan_scan("scan");
+    registry.register_plan_rel_scan("rel_scan");
 
     // 2. Document PUB sink → the pre-opened engine owns it (so every plan, local
     //    or queued, publishes to the same subscribers).
