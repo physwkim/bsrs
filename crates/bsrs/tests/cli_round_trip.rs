@@ -36,8 +36,9 @@ struct Manager {
     child: Child,
     control: String,
     checkpoints: String,
-    /// The `--metadata` file, when this manager made it up and so removes it.
-    metadata: Option<String>,
+    /// Its default `RE.md` file, removed with it; `None` when the test named
+    /// one with `--metadata`.
+    metadata: Option<std::path::PathBuf>,
 }
 
 impl Drop for Manager {
@@ -60,21 +61,13 @@ fn spawn_manager() -> Manager {
 }
 
 fn spawn_manager_with(extra_args: &[&str], envs: &[(&str, &str)]) -> Manager {
-    // Like the checkpoint journal: the default ~/.bsrs/metadata.json is the
-    // operator's, and its scan_id would leak between tests.
-    let md = format!(
-        "/tmp/bsrs-cli-it-{}-{}-md.json",
-        std::process::id(),
-        rand_id()
-    );
-    let mut m = spawn_manager_md(&md, extra_args, envs);
-    m.metadata = Some(md);
-    m
+    spawn_manager_md(None, extra_args, envs)
 }
 
-/// A manager keeping `RE.md` in `metadata`, which it leaves in place.
+/// A manager keeping `RE.md` in `metadata`, which outlives it, or by default
+/// beside its own checkpoint journal, which goes with it.
 #[allow(clippy::zombie_processes)]
-fn spawn_manager_md(metadata: &str, extra_args: &[&str], envs: &[(&str, &str)]) -> Manager {
+fn spawn_manager_md(metadata: Option<&str>, extra_args: &[&str], envs: &[(&str, &str)]) -> Manager {
     // The returned `Manager`'s Drop kills + waits the child, so this
     // does not actually leak. The lint can't see across struct boundaries.
     let id = rand_id();
@@ -101,13 +94,12 @@ fn spawn_manager_md(metadata: &str, extra_args: &[&str], envs: &[(&str, &str)]) 
             &documents,
             "--checkpoints",
             &checkpoints,
-            "--metadata",
-            metadata,
             "--soft-detectors",
             "1",
             "--soft-motors",
             "1",
         ])
+        .args(metadata.map(|md| ["--metadata", md]).into_iter().flatten())
         .args(extra_args)
         .envs(envs.iter().copied())
         .stdout(Stdio::piped())
@@ -120,11 +112,14 @@ fn spawn_manager_md(metadata: &str, extra_args: &[&str], envs: &[(&str, &str)]) 
     while Instant::now() < deadline {
         if std::path::Path::new(path).exists() {
             sleep(Duration::from_millis(50));
+            let metadata = metadata
+                .is_none()
+                .then(|| bsrs::engine::md_file::default_path(checkpoints.as_ref(), &control));
             return Manager {
                 child,
                 control,
                 checkpoints,
-                metadata: None,
+                metadata,
             };
         }
         sleep(Duration::from_millis(20));
@@ -316,6 +311,37 @@ fn full_count_e2e_through_cli() {
     assert!(done, "queue did not finish via CLI");
 }
 
+/// Opens the environment of a manager just started.
+fn open_environment(m: &Manager) {
+    let (_, _, c) = run_client(&m.control, &["environment", "open"]);
+    assert_eq!(c, 0);
+}
+
+/// Runs one `count` from the queue and reads back RE.md's scan_id.
+fn count_once(control: &str) -> serde_json::Value {
+    let (_, _, c) = run_client(control, &["queue", "add", "count", "det1", "1"]);
+    assert_eq!(c, 0);
+    let (status, _, _) = run_client(control, &["status"]);
+    let status: serde_json::Value = serde_json::from_str(&status).unwrap();
+    let before = status["plans_run"].as_u64().unwrap();
+    let (_, _, c) = run_client(control, &["queue", "start"]);
+    assert_eq!(c, 0);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let (out, _, _) = run_client(control, &["status"]);
+        let status: serde_json::Value = serde_json::from_str(&out).unwrap();
+        if status["plans_run"].as_u64() == Some(before + 1) && status["manager_state"] == "idle" {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the run did not finish: {out}");
+        sleep(Duration::from_millis(100));
+    }
+    let (out, _, c) = run_client(control, &["re", "metadata"]);
+    assert_eq!(c, 0);
+    let reply: serde_json::Value = serde_json::from_str(&out).unwrap();
+    reply["re_metadata"]["scan_id"].clone()
+}
+
 /// A restarted daemon numbers its next run after its last one: RE.md, the
 /// scan_id in it included, comes back from `--metadata`.
 #[test]
@@ -323,27 +349,29 @@ fn a_restarted_manager_numbers_its_run_after_the_last() {
     let dir = tempfile::tempdir().unwrap();
     let md = dir.path().join("metadata.json");
     for expected in [1, 2] {
-        let m = spawn_manager_md(md.to_str().unwrap(), &[], &[]);
-        let (_, _, c) = run_client(&m.control, &["environment", "open"]);
-        assert_eq!(c, 0);
-        let (_, _, c) = run_client(&m.control, &["queue", "add", "count", "det1", "1"]);
-        assert_eq!(c, 0);
-        let (_, _, c) = run_client(&m.control, &["queue", "start"]);
-        assert_eq!(c, 0);
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            let (out, _, _) = run_client(&m.control, &["status"]);
-            if out.contains("\"plans_run\": 1") && out.contains("\"manager_state\": \"idle\"") {
-                break;
-            }
-            assert!(Instant::now() < deadline, "the run did not finish: {out}");
-            sleep(Duration::from_millis(100));
-        }
-        let (out, _, c) = run_client(&m.control, &["re", "metadata"]);
-        assert_eq!(c, 0);
-        let reply: serde_json::Value = serde_json::from_str(&out).unwrap();
-        assert_eq!(reply["re_metadata"]["scan_id"], expected, "{out}");
+        let m = spawn_manager_md(Some(md.to_str().unwrap()), &[], &[]);
+        open_environment(&m);
+        assert_eq!(count_once(&m.control), expected);
         drop(m); // the daemon is killed; the next pass starts a new one
+    }
+}
+
+/// Two daemons on one host, journals in one directory and neither told
+/// where RE.md lives, keep apart files: one's runs leave the other's
+/// scan_id alone.
+#[test]
+fn two_managers_on_one_host_keep_their_own_scan_id() {
+    let engine = spawn_manager();
+    let practice = spawn_manager();
+    open_environment(&engine);
+    assert_eq!(count_once(&engine.control), 1);
+    assert_eq!(count_once(&engine.control), 2);
+    // Opened after the engine's runs, so a shared file would hand it 2.
+    open_environment(&practice);
+    assert_eq!(count_once(&practice.control), 1);
+    for m in [&engine, &practice] {
+        let file = m.metadata.as_ref().unwrap();
+        assert!(file.exists(), "{} was not written", file.display());
     }
 }
 

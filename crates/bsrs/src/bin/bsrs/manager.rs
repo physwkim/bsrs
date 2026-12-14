@@ -68,8 +68,9 @@ pub struct ManagerArgs {
     checkpoints: Option<std::path::PathBuf>,
 
     /// File every environment keeps `RE.md` in, so `scan_id` carries on
-    /// across environment reopens and daemon restarts.
-    /// Default: `~/.bsrs/metadata.json`.
+    /// across environment reopens and daemon restarts. Default: a file
+    /// beside the checkpoint journal, named after `--control`, so no two
+    /// daemons share one by default.
     #[arg(long)]
     metadata: Option<std::path::PathBuf>,
 
@@ -227,7 +228,9 @@ pub async fn run(args: ManagerArgs) -> i32 {
         .lua_evaluator(evaluator)
         .checkpoint_hook(ckpt_hook)
         .environment_hook(Arc::new(PersistMetadata(
-            args.metadata.clone().unwrap_or_else(default_md_path),
+            args.metadata
+                .clone()
+                .unwrap_or_else(|| default_md_path(&ckpt_path, &args.control)),
         )));
     if let Some(addr) = &args.metrics {
         sb = sb.metrics_address(addr);

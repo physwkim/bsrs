@@ -88,8 +88,9 @@ pub struct ConsoleArgs {
     #[arg(long)]
     checkpoints: Option<PathBuf>,
 
-    /// File `RE.md` is kept in, so `scan_id` carries on across restarts
-    /// (default `~/.bsrs/metadata.json`).
+    /// File `RE.md` is kept in, so `scan_id` carries on across restarts.
+    /// Default: a file beside the checkpoint journal, named after
+    /// `--control`, so no two daemons share one by default.
     #[arg(long)]
     metadata: Option<PathBuf>,
 
@@ -156,7 +157,10 @@ pub fn run(args: ConsoleArgs) -> i32 {
     re.set_checkpoint_hook(ckpt_store.into_hook());
     // RE.md on disk: the hook covers an environment a client reopens, and
     // the pre-opened engine, which the server never hooks, is given it here.
-    let md_path = args.metadata.clone().unwrap_or_else(default_md_path);
+    let md_path = args
+        .metadata
+        .clone()
+        .unwrap_or_else(|| default_md_path(&ckpt_path, &args.control));
     if let Err(e) = re.persist_md(md_path.clone()) {
         eprintln!("bsrs console: {e}");
         return 2;

@@ -74,16 +74,22 @@ impl MdFile {
     }
 }
 
-/// Where a daemon keeps `RE.md` unless told otherwise:
-/// `$XDG_STATE_HOME/bsrs/metadata.json`, else `~/.bsrs/metadata.json`.
-pub fn default_path() -> PathBuf {
-    if let Some(state) = std::env::var_os("XDG_STATE_HOME") {
-        return PathBuf::from(state).join("bsrs").join("metadata.json");
+/// Where a daemon keeps `RE.md` unless told otherwise: beside its checkpoint
+/// journal, named after its control endpoint. Two daemons on one host cannot
+/// bind one endpoint, so by default they never share a file, and so never
+/// each other's `scan_id`. The name escapes the endpoint byte for byte
+/// (`%XX`), so two endpoints never name one file.
+pub fn default_path(checkpoints: &Path, control: &str) -> PathBuf {
+    let mut name = String::from("metadata-");
+    for b in control.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_') {
+            name.push(char::from(b));
+        } else {
+            name.push_str(&format!("%{b:02X}"));
+        }
     }
-    if let Some(home) = std::env::var_os("HOME") {
-        return PathBuf::from(home).join(".bsrs").join("metadata.json");
-    }
-    PathBuf::from(".bsrs_metadata.json")
+    name.push_str(".json");
+    checkpoints.with_file_name(name)
 }
 
 #[cfg(test)]
@@ -106,6 +112,23 @@ mod tests {
             .unwrap()
             .collect();
         assert_eq!(left.len(), 1, "a temporary file was left behind");
+    }
+
+    #[test]
+    fn each_control_endpoint_has_its_own_file_beside_the_checkpoints() {
+        let ckpt = Path::new("/var/lib/bsrs/checkpoints.jsonl");
+        let engine = default_path(ckpt, "tcp://127.0.0.1:60615");
+        assert_eq!(
+            engine,
+            Path::new("/var/lib/bsrs/metadata-tcp%3A%2F%2F127.0.0.1%3A60615.json")
+        );
+        assert_eq!(engine, default_path(ckpt, "tcp://127.0.0.1:60615"));
+        assert_ne!(engine, default_path(ckpt, "tcp://127.0.0.1:63815"));
+        // Paths `_` or `/` would fold together stay apart.
+        assert_ne!(
+            default_path(ckpt, "ipc:///tmp/a:b"),
+            default_path(ckpt, "ipc:///tmp/a/b")
+        );
     }
 
     #[test]
