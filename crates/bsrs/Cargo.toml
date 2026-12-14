@@ -84,6 +84,9 @@ epics-base-rs = { version = "0.38.0", optional = true }
 epics-pva-rs = { version = "0.38.0", optional = true }
 rust-hdf5 = { version = "0.7.13", features = ["deflate"], optional = true }
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "test-util"] }
 async-trait.workspace = true
