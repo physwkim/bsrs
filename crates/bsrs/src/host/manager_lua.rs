@@ -30,12 +30,13 @@
 //!   `success`. Verified by
 //!   `re_abort_cancels_in_flight_lua_eval_plan` in
 //!   `crates/bsrs/tests/cli_round_trip.rs`.
-//! - **Lua code** (`while true do ... end`): the `kernel_interrupt`
-//!   JSON-RPC. A hook checked every [`INTERRUPT_CHECK`] instructions
-//!   raises [`INTERRUPTED`] in the eval running when it was asked, so
-//!   the task fails with that error. Code blocked in a Rust call (a
-//!   plan run by `RE:run`, a motor move) sees it only once the call
-//!   returns.
+//! - **The cell** (`while true do ... end`, or its own `RE:run`): the
+//!   `kernel_interrupt` JSON-RPC. A hook checked every
+//!   [`INTERRUPT_CHECK`] instructions raises [`INTERRUPTED`] in the eval
+//!   running when it was asked, and `RE:run` aborts the plan it drives
+//!   and raises it once the run ends, so the task fails with that
+//!   error. Code blocked in another Rust call (a motor move) sees it
+//!   only once the call returns.
 
 use std::sync::{Arc, Mutex as StdMutex};
 
@@ -71,9 +72,8 @@ pub const INTERRUPT_CHECK: u32 = 10_000;
 pub const INTERRUPTED: &str = "interrupted by kernel_interrupt";
 
 /// Where the interpreter's cell stands.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CellState {
-    #[default]
     Idle,
     Running,
     Interrupted,
@@ -83,35 +83,63 @@ enum CellState {
 /// the interpreter enters and leaves, so an interrupt reaches the cell
 /// running when it was asked and no later one. Interrupting and leaving
 /// are one lock apart: an interrupt either finds the cell, which then ends
-/// failed whatever it does after, or finds none.
-#[derive(Default)]
-struct Interrupt {
-    cell: StdMutex<CellState>,
+/// failed whatever it does after, or finds none. A watch, so `RE:run` can
+/// wait for the interrupt while it drives a plan.
+pub(crate) struct Interrupt {
+    cell: tokio::sync::watch::Sender<CellState>,
+}
+
+impl Default for Interrupt {
+    fn default() -> Self {
+        Self {
+            cell: tokio::sync::watch::Sender::new(CellState::Idle),
+        }
+    }
 }
 
 impl Interrupt {
+    /// The interrupt installed in `lua`; none outside a daemon cell.
+    pub(crate) fn of(lua: &Lua) -> Option<Arc<Interrupt>> {
+        lua.app_data_ref::<Arc<Interrupt>>().map(|i| Arc::clone(&i))
+    }
+
     /// Mark a cell running until the guard leaves or drops.
     fn enter(self: &Arc<Self>) -> Running {
-        *lock_recover(&self.cell) = CellState::Running;
+        self.cell.send_replace(CellState::Running);
         Running(self.clone())
     }
 
     /// Interrupt the running cell; whether there was one.
     fn interrupt(&self) -> bool {
-        let mut cell = lock_recover(&self.cell);
-        if *cell == CellState::Idle {
-            return false;
-        }
-        *cell = CellState::Interrupted;
-        true
+        let mut found = false;
+        self.cell.send_if_modified(|cell| {
+            found = *cell != CellState::Idle;
+            let modified = *cell == CellState::Running;
+            if modified {
+                *cell = CellState::Interrupted;
+            }
+            modified
+        });
+        found
     }
 
-    fn hit(&self) -> bool {
-        *lock_recover(&self.cell) == CellState::Interrupted
+    /// Whether the running cell is interrupted.
+    pub(crate) fn hit(&self) -> bool {
+        *self.cell.borrow() == CellState::Interrupted
+    }
+
+    /// Wait until the running cell is interrupted.
+    pub(crate) async fn interrupted(&self) {
+        // The sender is `self`, so the wait ends only at an interrupt.
+        let _ = self
+            .cell
+            .subscribe()
+            .wait_for(|cell| *cell == CellState::Interrupted)
+            .await;
     }
 
     fn running(&self) -> bool {
-        *lock_recover(&self.cell) != CellState::Idle
+        *self.cell.borrow() != CellState::Idle
     }
 }
 
@@ -121,7 +149,7 @@ struct Running(Arc<Interrupt>);
 impl Running {
     /// End the cell; whether it was interrupted.
     fn leave(&self) -> bool {
-        std::mem::take(&mut *lock_recover(&self.0.cell)) == CellState::Interrupted
+        self.0.cell.send_replace(CellState::Idle) == CellState::Interrupted
     }
 }
 
@@ -150,6 +178,7 @@ impl ManagerLuaState {
         interrupt: Arc<Interrupt>,
     ) -> mlua::Result<Lua> {
         let lua = build_shared_lua(re, registry)?;
+        lua.set_app_data(interrupt.clone());
         // Global, so coroutines the eval starts check it too.
         lua.set_global_hook(
             mlua::HookTriggers::new().every_nth_instruction(INTERRUPT_CHECK),
@@ -593,6 +622,69 @@ mod tests {
         let r = blocked.await.unwrap();
         assert_eq!(r.error.as_deref(), Some(INTERRUPTED), "{r:?}");
         assert!(!state.interrupt(), "the cell has ended");
+    }
+
+    /// An interrupt in the cell's own plan aborts the plan, as ^C in
+    /// bluesky's `RE(...)`, and the cell ends there.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_interrupt_aborts_the_cells_own_plan() {
+        use crate::event_model::{Document, ExitStatus};
+        let (slot, state) = fresh_state();
+        let re = Arc::new(RunEngine::new(vec![]));
+        let stops = Arc::new(StdMutex::new(Vec::new()));
+        let seen = stops.clone();
+        re.subscribe(Arc::new(move |doc: &Document| {
+            if let Document::Stop(stop) = doc {
+                seen.lock()
+                    .unwrap()
+                    .push((stop.exit_status, stop.reason.clone()));
+            }
+        }));
+        *slot.lock().await = Some(re.clone());
+        let state = Arc::new(state);
+        let cell = spawn_running(
+            &state,
+            "local function long_run()
+                coroutine.yield(msg.open_run())
+                coroutine.yield(msg.sleep(5))
+                coroutine.yield(msg.close_run())
+            end
+            RE:run(plan(long_run)); print('after')",
+        )
+        .await;
+        for _ in 0..200 {
+            if re.state() == crate::engine::EngineRunState::Running {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let asked = std::time::Instant::now();
+        assert!(state.interrupt());
+        let r = cell.await.unwrap();
+        assert!(asked.elapsed().as_secs() < 2, "the plan ran on");
+        assert_eq!(r.stdout, "", "the cell went on: {r:?}");
+        assert!(r.error.as_deref().unwrap().contains(INTERRUPTED), "{r:?}");
+        assert_eq!(
+            *stops.lock().unwrap(),
+            [(ExitStatus::Abort, Some(INTERRUPTED.to_string()))]
+        );
+        assert_eq!(re.state(), crate::engine::EngineRunState::Idle);
+        // The abort was the interrupted run's alone.
+        let r = state
+            .eval(
+                "RE:run(plan(function()
+                coroutine.yield(msg.open_run())
+                coroutine.yield(msg.close_run())
+            end))",
+            )
+            .await;
+        assert!(
+            r.return_value
+                .as_deref()
+                .unwrap()
+                .contains("exit_status=success"),
+            "{r:?}"
+        );
     }
 
     /// A coroutine the eval starts is interrupted with it.

@@ -46,6 +46,7 @@ use crate::core::reading::ReadingValue;
 #[cfg(feature = "ca")]
 use crate::devices::SignalRW;
 use crate::engine::{DocumentSink, RunEngine};
+use crate::host::manager_lua::{Interrupt, INTERRUPTED};
 #[cfg(feature = "ca")]
 use crate::host::motor_move::pv_signal;
 use mlua::{Lua, ThreadStatus, UserData, UserDataMethods, Value as LuaValue, Variadic};
@@ -627,7 +628,7 @@ pub struct LuaRunEngine {
 
 impl UserData for LuaRunEngine {
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
-        methods.add_method("run", |_, this, plan: mlua::AnyUserData| {
+        methods.add_method("run", |lua, this, plan: mlua::AnyUserData| {
             let plan_ud = plan
                 .borrow_mut::<LuaPlan>()
                 .map_err(mlua::Error::external)?;
@@ -641,26 +642,7 @@ impl UserData for LuaRunEngine {
                     coroutine_to_plan(lua, thread, args, re.clone())
                 }
             };
-            // Drive the plan to completion on bsrs's own runtime. Lua
-            // callbacks run from a sync REPL thread (see main.rs), so
-            // `block_on` here is safe.
-            let raw = crate::core::runtime::bsrs_runtime().block_on(re.run_async(plan));
-            // Drain BEFORE propagating any error. Buffered subscriber
-            // entries from worker-thread emits (monitor pumps,
-            // suspender watchers) must be flushed even when run_async
-            // itself returned Err (e.g. loop_timeout) — otherwise
-            // those callbacks are silently lost.
-            drain_lua_subscriber_buffers();
-            let result = raw.map_err(|e| mlua::Error::RuntimeError(format!("plan failed: {e}")))?;
-            Ok(format!(
-                "exit_status={} run_uid={}",
-                result.exit_status,
-                result
-                    .run_uids
-                    .last()
-                    .cloned()
-                    .unwrap_or_else(|| "—".into())
-            ))
+            run_plan(lua, &re, re.run_async(plan))
         });
         methods.add_method("pause", |_, this, deferred: Option<bool>| {
             this.re.pause(deferred.unwrap_or(false));
@@ -1020,7 +1002,7 @@ impl UserData for LuaRunEngine {
         // run_async_with(plan, opts) where opts = {md = {...}, subs = {f1, f2}}.
         methods.add_method(
             "run_async_with",
-            |_, this, (plan, opts): (mlua::AnyUserData, mlua::Table)| {
+            |lua, this, (plan, opts): (mlua::AnyUserData, mlua::Table)| {
                 let plan_ud = plan
                     .borrow_mut::<LuaPlan>()
                     .map_err(mlua::Error::external)?;
@@ -1076,24 +1058,58 @@ impl UserData for LuaRunEngine {
                     Err(e) => return Err(e),
                 }
                 let opts = crate::engine::RunOptions { md, subs };
-                let raw =
-                    crate::core::runtime::bsrs_runtime().block_on(re.run_async_with(plan, opts));
-                // Drain before error-propagation; see RE:run note.
-                drain_lua_subscriber_buffers();
-                let result =
-                    raw.map_err(|e| mlua::Error::RuntimeError(format!("plan failed: {e}")))?;
-                Ok(format!(
-                    "exit_status={} run_uid={}",
-                    result.exit_status,
-                    result
-                        .run_uids
-                        .last()
-                        .cloned()
-                        .unwrap_or_else(|| "—".into())
-                ))
+                run_plan(lua, &re, re.run_async_with(plan, opts))
             },
         );
     }
+}
+
+/// Drive a plan for `RE:run` / `RE:run_async_with` to its end on bsrs's own
+/// runtime; Lua callbacks run from a sync thread, so `block_on` is safe. In
+/// an interrupted cell, as ^C in bluesky's `RE(...)`, the plan is aborted
+/// (or not started) and the call raises [`INTERRUPTED`] once it has ended.
+fn run_plan(
+    lua: &Lua,
+    re: &RunEngine,
+    run: impl std::future::Future<Output = crate::core::error::Result<crate::engine::RunResult>>,
+) -> mlua::Result<String> {
+    let interrupt = Interrupt::of(lua);
+    let interrupted = || interrupt.as_ref().is_some_and(|i| i.hit());
+    if interrupted() {
+        return Err(mlua::Error::runtime(INTERRUPTED));
+    }
+    let raw = crate::core::runtime::bsrs_runtime().block_on(async {
+        let Some(interrupt) = &interrupt else {
+            return run.await;
+        };
+        tokio::pin!(run);
+        // Polled first, so the run has begun and an abort is its own.
+        tokio::select! {
+            biased;
+            r = &mut run => return r,
+            () = interrupt.interrupted() => {}
+        }
+        re.abort(INTERRUPTED);
+        run.await
+    });
+    // Drain BEFORE propagating any error. Buffered subscriber entries from
+    // worker-thread emits (monitor pumps, suspender watchers) must be
+    // flushed even when the run returned Err (e.g. loop_timeout) —
+    // otherwise those callbacks are silently lost.
+    drain_lua_subscriber_buffers();
+    if interrupted() {
+        return Err(mlua::Error::runtime(INTERRUPTED));
+    }
+    let result = raw.map_err(|e| mlua::Error::RuntimeError(format!("plan failed: {e}")))?;
+    Ok(format!(
+        "exit_status={} run_uid={}",
+        result.exit_status,
+        result
+            .run_uids
+            .last()
+            .cloned()
+            .unwrap_or_else(|| "—".into())
+    ))
 }
 
 /// Build a fresh Lua state with bsrs globals registered.

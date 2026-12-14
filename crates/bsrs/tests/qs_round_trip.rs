@@ -1898,6 +1898,95 @@ async fn kernel_interrupt_stops_the_running_lua_eval() {
     tokio::time::sleep(Duration::from_millis(300)).await;
 }
 
+/// Run `source` as a `lua_eval` cell to its end.
+#[cfg(feature = "host")]
+async fn eval_to_end(req: &Socket, source: &str) -> Value {
+    let r = rpc(req, "lua_eval", json!({ "source": source }));
+    let uid = r["task_uid"].as_str().expect("task_uid").to_owned();
+    poll(req, "task_result", json!({ "task_uid": uid }), |r| {
+        r["status"] != "running"
+    })
+    .await
+}
+
+/// `kernel_interrupt` during the cell's own plan aborts the plan, as ^C in
+/// bluesky's `RE(...)`, and the cell ends failed there, for `RE:run` and
+/// `RE:run_async_with` alike.
+#[cfg(feature = "host")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn kernel_interrupt_aborts_the_cells_own_plan() {
+    let shutdown = spawn_lua_server(Registry::new());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let req = req_socket(shutdown.control_endpoint());
+    open_environment(&req).await;
+    let r = eval_to_end(
+        &req,
+        "function long_run()
+            coroutine.yield(msg.open_run())
+            coroutine.yield(msg.sleep(5))
+            coroutine.yield(msg.close_run())
+        end
+        function short_run()
+            coroutine.yield(msg.open_run())
+            coroutine.yield(msg.close_run())
+        end
+        function keep_stop(name, doc) if name == 'stop' then stop = doc end end",
+    )
+    .await;
+    assert_eq!(r["status"], "completed", "{r}");
+
+    for run in [
+        "RE:run(plan(long_run))",
+        "RE:run_async_with(plan(long_run), {subs = {keep_stop}})",
+    ] {
+        let r = rpc(
+            &req,
+            "lua_eval",
+            json!({ "source": format!("stop = nil; {run}; print('after')") }),
+        );
+        let uid = r["task_uid"].as_str().expect("task_uid").to_owned();
+        poll(&req, "status", json!({}), |s| s["re_state"] == "running").await;
+        let asked = std::time::Instant::now();
+        let r = rpc(&req, "kernel_interrupt", json!({"interrupt_task": true}));
+        assert_eq!(r["success"], true, "{r}");
+        let r = poll(&req, "task_result", json!({"task_uid": uid}), |r| {
+            r["status"] != "running"
+        })
+        .await;
+        assert!(
+            asked.elapsed() < Duration::from_secs(2),
+            "{run}: the plan ran on"
+        );
+        assert_eq!(r["status"], "failed", "{run}: {r}");
+        assert_eq!(r["result"]["stdout"], "", "{run}: the cell went on: {r}");
+        let tb = r["result"]["traceback"].as_str().unwrap();
+        assert!(tb.contains(bsrs::host::manager_lua::INTERRUPTED), "{r}");
+        let s = rpc(&req, "status", json!({}));
+        assert_eq!(s["re_state"], "idle", "{s}");
+        assert_no_running_cell(&req);
+    }
+    // The run closed as aborted, for the interrupt.
+    let r = eval_to_end(&req, "stop").await;
+    let stop: Value = serde_json::from_str(r["result"]["return_value"].as_str().unwrap()).unwrap();
+    assert_eq!(stop["exit_status"], "abort", "{stop}");
+    assert_eq!(
+        stop["reason"],
+        bsrs::host::manager_lua::INTERRUPTED,
+        "{stop}"
+    );
+    // The abort was the interrupted run's alone.
+    let r = eval_to_end(&req, "RE:run(plan(short_run))").await;
+    assert!(
+        r["result"]["return_value"]
+            .as_str()
+            .unwrap()
+            .contains("exit_status=success"),
+        "{r}"
+    );
+    shutdown.shutdown();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+}
+
 /// With no cell running, an interrupt hits nothing and is refused, asked
 /// with `interrupt_task` or not.
 #[cfg(feature = "host")]
