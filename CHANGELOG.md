@@ -6,9 +6,23 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-15
+
 ### Changed
 
 - EPICS backends move to epics-rs 0.38.1 from 0.38.0.
+
+### Added
+
+- Lua `ca_signal`, a string-valued CA signal, for records `ca_motor`
+  refuses, such as a `bo`.
+
+### Fixed
+
+- `examples/mini_beamline/06_dcm_energy.lua` sets `mini:KohzuModeBO`
+  through `ca_signal`, so the first Known issue of 0.7.0 is gone.
+- `mini-beamline-qs`'s `Dcm::set_dyn` ends with a Status timeout after
+  30 s where it waited without limit for `mini:KohzuMoving`.
 
 ## [0.7.0] - 2026-12-12
 
