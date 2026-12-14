@@ -684,6 +684,212 @@ impl Registry {
         };
         self.register_plan_with_meta(name, factory, meta);
     }
+
+    /// Convenience: register the 1-D step `scan(detectors, motor, start,
+    /// stop, num)`: `num` evenly spaced points from `start` to `stop`, both
+    /// included, reading the detectors and the motor at each.
+    pub fn register_plan_scan(&mut self, name: impl Into<String>) {
+        let factory: PlanFactory = Arc::new(|reg, args| {
+            let scan = parse_scan_args("scan", args)?;
+            let (detectors, motor, reader) = scan.devices(reg)?;
+            Ok(crate::plans::scan_1d(
+                detectors, motor, reader, scan.start, scan.stop, scan.num,
+            ))
+        });
+        let meta = scan_meta(
+            "Step one motor through `num` evenly spaced points from `start` to `stop`, \
+             reading the detectors at each.",
+            "",
+        );
+        self.register_plan_with_meta(name, factory, meta);
+    }
+
+    /// Convenience: register bluesky's 1-D `rel_scan(detectors, motor, start,
+    /// stop, num)`: a `scan` whose bounds are offsets from the motor's
+    /// setpoint as the run starts, after which the motor goes back there.
+    /// The setpoint is read when the item runs, not when it is queued; a
+    /// motor that cannot say where it is fails the run before it moves.
+    pub fn register_plan_rel_scan(&mut self, name: impl Into<String>) {
+        let factory: PlanFactory = Arc::new(|reg, args| {
+            let scan = parse_scan_args("rel_scan", args)?;
+            let (detectors, motor, reader) = scan.devices(reg)?;
+            let locator = reg
+                .locatable(&scan.motor)
+                .ok_or_else(|| format!("rel_scan: {} cannot report its position", scan.motor))?
+                .clone();
+            let ScanArgs {
+                start, stop, num, ..
+            } = scan;
+            Ok(crate::core::plan_box(async_stream::stream! {
+                let current = match locator.locate_dyn().await {
+                    Ok(at) => at.setpoint,
+                    Err(e) => {
+                        yield crate::core::msg::Msg::Fail(format!(
+                            "rel_scan({}): locate failed: {e}",
+                            locator.name()
+                        ));
+                        return;
+                    }
+                };
+                let mut inner =
+                    crate::plans::rel_scan(detectors, motor, reader, current, start, stop, num);
+                while let Some(item) = futures::StreamExt::next(&mut inner).await {
+                    // rel_scan yields only Bare items.
+                    let (crate::core::PlanItem::Bare(m) | crate::core::PlanItem::Respond(m, _)) =
+                        item;
+                    yield m;
+                }
+            }))
+        });
+        let meta = scan_meta(
+            "Step one motor through `num` evenly spaced points from `start` to `stop`, \
+             both relative to where it is when the run starts, reading the detectors at \
+             each; the motor returns there afterwards.",
+            ", relative to the motor's position at the start",
+        );
+        self.register_plan_with_meta(name, factory, meta);
+    }
+}
+
+/// The schema `scan` and `rel_scan` share; `bound` follows each bound's
+/// description.
+fn scan_meta(description: &str, bound: &str) -> PlanMeta {
+    let param = |name: &str, ty: &str, about: String| {
+        ParamSpec::new(name, ParamKind::PositionalOrKeyword)
+            .with_type(ty)
+            .with_description(about)
+    };
+    PlanMeta {
+        description: Some(description.to_string()),
+        parameters: vec![
+            param(
+                "detectors",
+                "typing.List[Readable]",
+                "Readable device names to read at each point.".into(),
+            ),
+            param("motor", "Movable", "The movable device to step.".into()),
+            param("start", "float", format!("First position{bound}.")),
+            param("stop", "float", format!("Last position{bound}.")),
+            param("num", "int", "Number of points.".into()),
+        ],
+    }
+}
+
+/// A scan's detectors, its motor, and the motor as it is read.
+type ScanDevices = (
+    Vec<Arc<dyn ReadableObj>>,
+    Arc<dyn MovableObj>,
+    Arc<dyn ReadableObj>,
+);
+
+/// A 1-D `scan` or `rel_scan` queue item's arguments.
+#[derive(Debug, PartialEq)]
+struct ScanArgs {
+    plan: &'static str,
+    detectors: Vec<String>,
+    motor: String,
+    start: f64,
+    stop: f64,
+    num: usize,
+}
+
+impl ScanArgs {
+    /// The detectors, and the motor as it is moved and as it is read.
+    fn devices(&self, reg: &Registry) -> Result<ScanDevices, String> {
+        let plan = self.plan;
+        let detectors = self
+            .detectors
+            .iter()
+            .map(|d| {
+                reg.readable(d)
+                    .cloned()
+                    .ok_or_else(|| format!("{plan}: unknown detector: {d}"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let motor = reg
+            .movable(&self.motor)
+            .ok_or_else(|| format!("{plan}: {} is not a movable device", self.motor))?
+            .clone();
+        let reader = reg
+            .readable(&self.motor)
+            .ok_or_else(|| format!("{plan}: {} cannot be read", self.motor))?
+            .clone();
+        Ok((detectors, motor, reader))
+    }
+}
+
+/// `scan` / `rel_scan(detectors, motor, start, stop, num)` from a queue item,
+/// bound as Python binds the signature: each parameter once, by position or
+/// by keyword. bluesky's `args: [[dets], motor, start, stop]` with
+/// `kwargs: {num}` is that rule too.
+fn parse_scan_args(plan: &'static str, args: &Value) -> Result<ScanArgs, String> {
+    const PARAMS: [&str; 5] = ["detectors", "motor", "start", "stop", "num"];
+    let obj = args
+        .as_object()
+        .ok_or_else(|| format!("{plan} args must be object; got {args}"))?;
+    let positional = match obj.get("args") {
+        None | Some(Value::Null) => &[][..],
+        Some(Value::Array(a)) => a.as_slice(),
+        Some(other) => return Err(format!("{plan}: args {other} is not a list")),
+    };
+    if positional.len() > PARAMS.len() {
+        return Err(format!("{plan} takes (detectors, motor, start, stop, num)"));
+    }
+    let mut bound: [Option<&Value>; 5] = [None; 5];
+    for (slot, value) in bound.iter_mut().zip(positional) {
+        *slot = Some(value);
+    }
+    if let Some(kwargs) = obj.get("kwargs").filter(|k| !k.is_null()) {
+        let kwargs = kwargs
+            .as_object()
+            .ok_or_else(|| format!("{plan}: kwargs {kwargs} is not a map"))?;
+        for (key, value) in kwargs {
+            let i = PARAMS
+                .iter()
+                .position(|p| p == key)
+                .ok_or_else(|| format!("{plan} takes no argument {key:?}"))?;
+            if bound[i].replace(value).is_some() {
+                return Err(format!("{plan} got {key} twice"));
+            }
+        }
+    }
+    let [Some(detectors), Some(motor), Some(start), Some(stop), Some(num)] = bound else {
+        let missing = PARAMS
+            .iter()
+            .zip(bound)
+            .find_map(|(p, v)| v.is_none().then_some(*p))
+            .unwrap_or_default();
+        return Err(format!("{plan}: missing '{missing}' argument"));
+    };
+    let detectors = detectors
+        .as_array()
+        .ok_or_else(|| format!("{plan}: detectors {detectors} is not a list"))?
+        .iter()
+        .map(|d| {
+            d.as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| format!("{plan}: detector {d} is not a device name"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let motor = motor
+        .as_str()
+        .ok_or_else(|| format!("{plan}: motor {motor} is not a device name"))?
+        .to_owned();
+    let position = |name: &str, v: &Value| {
+        v.as_f64()
+            .ok_or_else(|| format!("{plan}: {name} {v} is not a number"))
+    };
+    let num = num
+        .as_u64()
+        .ok_or_else(|| format!("{plan}: num {num} is not a count"))?;
+    Ok(ScanArgs {
+        plan,
+        detectors,
+        motor,
+        start: position("start", start)?,
+        stop: position("stop", stop)?,
+        num: num as usize,
+    })
 }
 
 /// An `mv` queue item's arguments.
@@ -1025,6 +1231,174 @@ mod tests {
             json!({"args": [["a"]]}),
         ] {
             assert!(parse_count_args(&bad).is_err(), "{bad}");
+        }
+    }
+
+    // Each parameter binds once, by position or by keyword, so bluesky's
+    // positional form, the gate's keyword form and any mix read alike.
+    #[test]
+    fn scan_binds_each_argument_by_position_or_keyword() {
+        use serde_json::json;
+        let expected = ScanArgs {
+            plan: "scan",
+            detectors: vec!["d1".into(), "d2".into()],
+            motor: "m1".into(),
+            start: -1.0,
+            stop: 2.5,
+            num: 4,
+        };
+        for item in [
+            json!({"args": [["d1", "d2"], "m1", -1, 2.5, 4]}),
+            json!({"args": [["d1", "d2"], "m1", -1, 2.5], "kwargs": {"num": 4}}),
+            json!({"kwargs": {"detectors": ["d1", "d2"], "motor": "m1",
+                              "start": -1, "stop": 2.5, "num": 4}}),
+            json!({"args": [["d1", "d2"]], "kwargs": {"num": 4, "stop": 2.5,
+                                                    "motor": "m1", "start": -1}}),
+        ] {
+            assert_eq!(
+                parse_scan_args("scan", &item).as_ref(),
+                Ok(&expected),
+                "{item}"
+            );
+        }
+    }
+
+    #[test]
+    fn scan_refuses_what_it_cannot_read() {
+        use serde_json::json;
+        for (item, why) in [
+            (json!({}), "scan: missing 'detectors' argument"),
+            (
+                json!({"args": [["d1"], "m1", 0, 1]}),
+                "scan: missing 'num' argument",
+            ),
+            (
+                json!({"args": [["d1"], "m1", 0, 1, 3, 4]}),
+                "scan takes (detectors, motor, start, stop, num)",
+            ),
+            (
+                json!({"args": [["d1"], "m1", 0, 1, 3], "kwargs": {"num": 3}}),
+                "scan got num twice",
+            ),
+            (
+                json!({"args": [["d1"], "m1", 0, 1, 3], "kwargs": {"per_step": null}}),
+                "scan takes no argument \"per_step\"",
+            ),
+            (
+                json!({"args": ["d1", "m1", 0, 1, 3]}),
+                "scan: detectors \"d1\" is not a list",
+            ),
+            (
+                json!({"args": [["d1", 2], "m1", 0, 1, 3]}),
+                "scan: detector 2 is not a device name",
+            ),
+            (
+                json!({"args": [["d1"], 7, 0, 1, 3]}),
+                "scan: motor 7 is not a device name",
+            ),
+            (
+                json!({"args": [["d1"], "m1", "0", 1, 3]}),
+                "scan: start \"0\" is not a number",
+            ),
+            (
+                json!({"args": [["d1"], "m1", 0, 1, 2.5]}),
+                "scan: num 2.5 is not a count",
+            ),
+            (
+                json!({"args": "d1", "kwargs": {"num": 1}}),
+                "scan: args \"d1\" is not a list",
+            ),
+        ] {
+            assert_eq!(parse_scan_args("scan", &item).unwrap_err(), why, "{item}");
+        }
+    }
+
+    // A device the scan cannot move, or cannot read, is refused before a
+    // plan is built.
+    #[test]
+    fn scan_refuses_a_motor_it_cannot_move_or_read() {
+        use crate::backends::soft::{SoftDetector, SoftMotor};
+        use serde_json::json;
+        let mut reg = Registry::new();
+        reg.register_readable("det1", SoftDetector::new("det1") as Arc<dyn ReadableObj>);
+        reg.register_movable("blind", Arc::new(SoftMotor::new("blind", Some(0.0))));
+        let unplaced = Arc::new(SoftMotor::new("unplaced", Some(0.0)));
+        reg.register_movable("unplaced", unplaced.clone());
+        reg.register_readable("unplaced", unplaced);
+        reg.register_plan_scan("scan");
+        reg.register_plan_rel_scan("rel_scan");
+        let build = |plan: &str, motor: &str| {
+            let item = json!({"args": [["det1"], motor, 0, 1, 2]});
+            reg.plan(plan).unwrap()(&reg, &item).err()
+        };
+        assert_eq!(
+            build("scan", "det1").as_deref(),
+            Some("scan: det1 is not a movable device")
+        );
+        assert_eq!(
+            build("scan", "blind").as_deref(),
+            Some("scan: blind cannot be read")
+        );
+        assert_eq!(
+            build("rel_scan", "nothing").as_deref(),
+            Some("rel_scan: nothing is not a movable device")
+        );
+        assert_eq!(
+            build("rel_scan", "unplaced").as_deref(),
+            Some("rel_scan: unplaced cannot report its position")
+        );
+    }
+
+    /// A motor that moves but cannot say where it is.
+    struct Lost;
+
+    impl crate::core::msg::NamedObj for Lost {
+        fn name(&self) -> &str {
+            "lost"
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl MovableObj for Lost {
+        async fn set_dyn(&self, _value: f64) -> Status {
+            Status::done()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl LocatableObj for Lost {
+        async fn locate_dyn(&self) -> Result<crate::core::msg::DynLocation> {
+            Err(crate::core::error::BsrsError::Backend("no readback".into()))
+        }
+    }
+
+    // A rel_scan whose motor cannot say where it is fails the run before
+    // anything moves, instead of scanning around zero.
+    #[tokio::test]
+    async fn a_rel_scan_that_cannot_locate_its_motor_fails_before_it_moves() {
+        use crate::backends::soft::SoftDetector;
+        use crate::core::msg::Msg;
+        use crate::core::PlanItem;
+        use futures::StreamExt;
+        let mut reg = Registry::new();
+        reg.register_readable("det1", SoftDetector::new("det1") as Arc<dyn ReadableObj>);
+        reg.register_readable("lost", SoftDetector::new("lost") as Arc<dyn ReadableObj>);
+        reg.register_movable("lost", Arc::new(Lost));
+        reg.register_locatable("lost", Arc::new(Lost));
+        reg.register_plan_rel_scan("rel_scan");
+        let item = serde_json::json!({"args": [["det1"], "lost", -1, 1, 3]});
+        let plan = reg.plan("rel_scan").unwrap()(&reg, &item).unwrap();
+        let msgs: Vec<Msg> = plan
+            .map(|(PlanItem::Bare(m) | PlanItem::Respond(m, _))| m)
+            .collect()
+            .await;
+        assert_eq!(msgs.len(), 1, "{msgs:?}");
+        match &msgs[0] {
+            Msg::Fail(why) => assert_eq!(
+                why,
+                "rel_scan(lost): locate failed: backend error: no readback"
+            ),
+            other => panic!("expected Fail, got {other:?}"),
         }
     }
 }

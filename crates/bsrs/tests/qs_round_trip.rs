@@ -4029,6 +4029,187 @@ async fn a_bluesky_count_item_reads_its_detectors() {
     shutdown.shutdown();
 }
 
+/// The documents of one run, by name.
+fn named<'a>(docs: &'a [(String, Value)], name: &str) -> Vec<&'a Value> {
+    docs.iter()
+        .filter(|(n, _)| n == name)
+        .map(|(_, body)| body)
+        .collect()
+}
+
+/// The first history item, once there is one.
+async fn first_history_item(req: &Socket) -> Value {
+    for _ in 0..50 {
+        let history = rpc(req, "history_get", json!({}));
+        if history["items"].as_array().is_some_and(|i| !i.is_empty()) {
+            return history["items"][0].clone();
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("no history item");
+}
+
+/// A `scan` item, by keyword as the gate sends it, opens one run: its one
+/// descriptor holds the motor and the detector, each point is an event, and
+/// the item's meta lands in the start. A meta that is not an object is
+/// still refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scan_item_steps_its_motor_in_one_run() {
+    let motor = Arc::new(SoftMotor::new("m1", Some(0.0)));
+    let mut reg = Registry::new();
+    reg.register_positioner("m1", motor.clone());
+    reg.register_readable("det1", SoftDetector::new("det1") as Arc<dyn ReadableObj>);
+    reg.register_plan_scan("scan");
+    let (shutdown, sub) = spawn_server_with_documents(reg);
+    let req = req_socket(shutdown.control_endpoint());
+    assert_eq!(rpc(&req, "environment_open", json!({}))["success"], true);
+    let kwargs =
+        json!({"detectors": ["det1"], "motor": "m1", "start": -1.0, "stop": 1.0, "num": 3});
+    let r = rpc(
+        &req,
+        "queue_item_add",
+        json!({"item": {"name": "scan", "kwargs": kwargs, "meta": "tok-1"}}),
+    );
+    assert_eq!(r["success"], false, "{r}");
+    assert_eq!(r["msg"], "item.meta must be an object", "{r}");
+    let r = rpc(
+        &req,
+        "queue_item_add",
+        json!({"item": {"name": "scan", "kwargs": kwargs, "meta": {"gate_token": "tok-1"}}}),
+    );
+    assert_eq!(r["success"], true, "{r}");
+    assert_eq!(rpc(&req, "queue_start", json!({}))["success"], true);
+
+    let docs = documents_to_stop(&sub);
+    let start = named(&docs, "start");
+    assert_eq!(start.len(), 1, "{docs:?}");
+    assert_eq!(start[0]["plan_name"], "scan");
+    assert_eq!(start[0]["motors"], json!(["m1"]));
+    assert_eq!(start[0]["detectors"], json!(["det1"]));
+    assert_eq!(start[0]["gate_token"], "tok-1");
+    let descriptors = named(&docs, "descriptor");
+    assert_eq!(descriptors.len(), 1, "{docs:?}");
+    let objects = descriptors[0]["object_keys"]
+        .as_object()
+        .expect("object_keys");
+    assert!(
+        objects.contains_key("m1") && objects.contains_key("det1"),
+        "{}",
+        descriptors[0]
+    );
+    let positions: Vec<Value> = named(&docs, "event")
+        .iter()
+        .map(|e| e["data"]["m1"].clone())
+        .collect();
+    assert_eq!(positions, [json!(-1.0), json!(0.0), json!(1.0)], "{docs:?}");
+    assert_eq!(named(&docs, "stop")[0]["exit_status"], "success");
+
+    let item = first_history_item(&req).await;
+    assert_eq!(item["result"]["exit_status"], "success", "{item}");
+    assert_eq!(
+        item["result"]["run_uids"],
+        json!([start[0]["uid"]]),
+        "{item}"
+    );
+    assert_eq!(motor.locate_dyn().await.unwrap().readback, 1.0);
+    shutdown.shutdown();
+}
+
+/// bluesky's `rel_scan(detectors, motor, start, stop, num=)` item, the bounds
+/// positional and `num` by keyword, scans around where the motor is when it
+/// runs, in one run, and puts the motor back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rel_scan_item_scans_around_the_motor_and_puts_it_back() {
+    let motor = Arc::new(SoftMotor::new("m1", Some(5.0)));
+    let mut reg = Registry::new();
+    reg.register_positioner("m1", motor.clone());
+    reg.register_readable("det1", SoftDetector::new("det1") as Arc<dyn ReadableObj>);
+    reg.register_plan_rel_scan("rel_scan");
+    let (shutdown, sub) = spawn_server_with_documents(reg);
+    let req = req_socket(shutdown.control_endpoint());
+    assert_eq!(rpc(&req, "environment_open", json!({}))["success"], true);
+    let r = rpc(
+        &req,
+        "queue_item_add",
+        json!({"item": {"name": "rel_scan", "args": [["det1"], "m1", -1, 1],
+                        "kwargs": {"num": 3}}}),
+    );
+    assert_eq!(r["success"], true, "{r}");
+    assert_eq!(rpc(&req, "queue_start", json!({}))["success"], true);
+
+    let docs = documents_to_stop(&sub);
+    assert_eq!(named(&docs, "start").len(), 1, "{docs:?}");
+    let descriptors = named(&docs, "descriptor");
+    assert_eq!(descriptors.len(), 1, "{docs:?}");
+    let objects = descriptors[0]["object_keys"]
+        .as_object()
+        .expect("object_keys");
+    assert!(
+        objects.contains_key("m1") && objects.contains_key("det1"),
+        "{}",
+        descriptors[0]
+    );
+    let positions: Vec<Value> = named(&docs, "event")
+        .iter()
+        .map(|e| e["data"]["m1"].clone())
+        .collect();
+    assert_eq!(positions, [json!(4.0), json!(5.0), json!(6.0)], "{docs:?}");
+
+    let item = first_history_item(&req).await;
+    assert_eq!(item["result"]["exit_status"], "success", "{item}");
+    assert_eq!(item["result"]["run_uids"].as_array().map(Vec::len), Some(1));
+    assert_eq!(motor.locate_dyn().await.unwrap().readback, 5.0);
+    shutdown.shutdown();
+}
+
+/// `scan` and `rel_scan` export their parameters as `count` does, the motor
+/// typed `Movable` so a client can tell it from the numbers beside it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn plans_allowed_types_a_scans_motor_as_movable() {
+    let mut reg = Registry::new();
+    reg.register_plan_scan("scan");
+    reg.register_plan_rel_scan("rel_scan");
+    let shutdown = spawn_server(reg);
+    let req = req_socket(shutdown.control_endpoint());
+    let r = rpc(&req, "plans_allowed", json!({}));
+    for plan in ["scan", "rel_scan"] {
+        let p = &r["plans_allowed"][plan];
+        assert!(
+            p["description"].as_str().is_some_and(|d| !d.is_empty()),
+            "{r}"
+        );
+        let params: Vec<(Value, Value, Value)> = p["parameters"]
+            .as_array()
+            .expect("parameters")
+            .iter()
+            .map(|x| {
+                assert!(
+                    x["description"].as_str().is_some_and(|d| !d.is_empty()),
+                    "{x}"
+                );
+                assert!(x.get("default").is_none(), "{plan} requires {x}");
+                (
+                    x["name"].clone(),
+                    x["kind"]["value"].clone(),
+                    x["annotation"]["type"].clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            params,
+            [
+                (json!("detectors"), json!(1), json!("typing.List[Readable]")),
+                (json!("motor"), json!(1), json!("Movable")),
+                (json!("start"), json!(1), json!("float")),
+                (json!("stop"), json!(1), json!("float")),
+                (json!("num"), json!(1), json!("int")),
+            ],
+            "{plan}: {r}"
+        );
+    }
+    shutdown.shutdown();
+}
+
 /// A batch whose uids hold something that is not a uid is refused whole,
 /// not run on the rest.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

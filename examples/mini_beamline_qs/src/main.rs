@@ -105,6 +105,8 @@ async fn run(args: Args) -> i32 {
     let mut reg = Registry::new();
     reg.register_plan_count("count");
     reg.register_plan_mv("mv");
+    reg.register_plan_scan("scan");
+    reg.register_plan_rel_scan("rel_scan");
 
     // ---- single-axis CA devices (so plain plans still work) ----
     let ph_mtr = match bsrs::host::ca_devices::CaMotor::connect_async(
