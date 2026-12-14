@@ -66,6 +66,19 @@ pub enum EngineRunState {
     Halting,
 }
 
+impl EngineRunState {
+    /// The name bluesky's `RE.state` gives it.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Running => "running",
+            Self::Paused => "paused",
+            Self::Aborting => "aborting",
+            Self::Halting => "halting",
+        }
+    }
+}
+
 /// Document callback signature for [`RunEngine::subscribe`].
 ///
 /// Callbacks are invoked synchronously in `broadcast` order (after static
@@ -99,8 +112,9 @@ pub type MdNormalizer =
     Arc<dyn Fn(HashMap<String, Value>) -> Result<HashMap<String, Value>> + Send + Sync + 'static>;
 
 /// `scan_id_source` hook signature. Called on each `OpenRun` (when no
-/// `scan_id` is supplied via the Msg) to produce the next scan id.
-/// Mirrors bluesky's `scan_id_source(md) -> int`.
+/// `scan_id` is supplied via the Msg) with the persistent `RE.md` to produce
+/// the next scan id. Mirrors bluesky's `scan_id_source(md) -> int`; without
+/// one, the next id is `RE.md["scan_id"] + 1`, as bluesky's default.
 pub type ScanIdSource = Arc<dyn Fn(&HashMap<String, Value>) -> Result<u64> + Send + Sync + 'static>;
 
 /// Plan-wrapper signature. Each registered preprocessor is applied to
@@ -388,12 +402,9 @@ pub struct RunEngine {
     sub_counter: AtomicU64,
     state: Mutex<EngineState>,
     /// Persistent metadata, merged into every `OpenRun`. Mirrors
-    /// `bluesky.run_engine.RunEngine.md`.
-    md: StdMutex<HashMap<String, Value>>,
-    /// Auto-incrementing scan_id, bumped when a run does not supply one.
-    /// Bluesky stores this inside `md["scan_id"]`; bsrs mirrors that
-    /// behavior — every successful `OpenRun` sets `md["scan_id"] = id+1`.
-    scan_id: AtomicU64,
+    /// `bluesky.run_engine.RunEngine.md`; its `scan_id` is the last run's,
+    /// and nothing else counts runs.
+    md: StdMutex<Md>,
     /// Dynamic Document subscribers. Inserted/removed via
     /// `subscribe` / `unsubscribe`. Wrapped in `Arc` so spawned tasks
     /// (monitor pumps) can re-read the live list on each tick.
@@ -420,13 +431,10 @@ pub struct RunEngine {
     loop_timeout: StdMutex<Option<Duration>>,
     /// Optional handler for `Msg::Input`. `None` = inputs fail.
     input_handler: StdMutex<Option<InputHandler>>,
-    /// Per-call metadata supplied via `run_async_with`. Cleared at
-    /// run end. Mirrors bluesky's `_metadata_per_call`.
+    /// Per-call metadata supplied via `run_async_with`. Mirrors bluesky's
+    /// `_metadata_per_call`. Written only by the run holding the engine:
+    /// set once it has claimed it, cleared before it lets go.
     per_call_md: StdMutex<HashMap<String, Value>>,
-    /// Subscription ids staged by `run_async_with` *before*
-    /// `run_async` clears engine state. `run_async` migrates these
-    /// into `state.temp_subscribers` after its reset.
-    staged_temp_subs: StdMutex<Vec<SubscriptionId>>,
     /// Side-channel for the most recently-processed `Msg`'s result.
     /// Producers (Lua coroutine bridge, future async-fn plans) poll
     /// `take_msg_result` between Msg yields.
@@ -444,6 +452,28 @@ pub struct RunEngine {
     /// appends a JSONL line so a post-restart audit can answer
     /// "where was the engine at last shutdown?".
     checkpoint_hook: StdMutex<Option<CheckpointHook>>,
+}
+
+/// `RE.md` and the file it is kept in, once [`RunEngine::persist_md`] names
+/// one.
+#[derive(Default)]
+struct Md {
+    map: HashMap<String, Value>,
+    file: Option<super::MdFile>,
+}
+
+impl Md {
+    /// Apply `edit`, saving the result first: the map never holds a value
+    /// its file failed to take, so a failed save leaves both unchanged.
+    fn change(&mut self, edit: impl FnOnce(&mut HashMap<String, Value>)) -> Result<()> {
+        let mut next = self.map.clone();
+        edit(&mut next);
+        if let Some(file) = &self.file {
+            file.save(&next)?;
+        }
+        self.map = next;
+        Ok(())
+    }
 }
 
 #[derive(Default)]
@@ -778,8 +808,7 @@ impl RunEngine {
             suspender_count: AtomicU64::new(0),
             sub_counter: AtomicU64::new(0),
             state: Mutex::new(EngineState::default()),
-            md: StdMutex::new(HashMap::new()),
-            scan_id: AtomicU64::new(0),
+            md: StdMutex::new(Md::default()),
             subscribers: Arc::new(StdMutex::new(Vec::new())),
             commands: StdMutex::new(HashMap::new()),
             md_validator: StdMutex::new(None),
@@ -792,7 +821,6 @@ impl RunEngine {
             loop_timeout: StdMutex::new(None),
             input_handler: StdMutex::new(None),
             per_call_md: StdMutex::new(HashMap::new()),
-            staged_temp_subs: StdMutex::new(Vec::new()),
             last_msg_result: StdMutex::new(MsgResult::None),
             signal_installed: AtomicBool::new(false),
             record_interruptions: AtomicBool::new(false),
@@ -826,27 +854,16 @@ impl RunEngine {
         std::mem::replace(&mut *self.last_msg_result.lock().unwrap(), MsgResult::None)
     }
 
+    /// Async entry point — drive a plan to completion.
+    pub async fn run_async(&self, plan: Plan) -> Result<RunResult> {
+        self.run_async_with(plan, RunOptions::default()).await
+    }
+
     /// Async entry point with per-call options. Mirrors bluesky's
     /// `RE(plan, subs, **md)`. The supplied `md` is merged into every
     /// `OpenRun` for this run only; the `subs` are installed before
     /// the plan starts and auto-removed at run end.
     pub async fn run_async_with(&self, plan: Plan, opts: RunOptions) -> Result<RunResult> {
-        // Stage per-call md and temp subs before run_async resets state.
-        *self.per_call_md.lock().unwrap() = opts.md;
-        let mut staged_ids = Vec::new();
-        for cb in opts.subs {
-            staged_ids.push(self.subscribe(cb));
-        }
-        // Splice the staged ids into temp_subscribers so the run-end
-        // cleanup removes them. We need an owned guard because
-        // run_async clears state at the top — push *after* its
-        // pre-flight, via a one-shot stash.
-        *self.staged_temp_subs.lock().unwrap() = staged_ids;
-        self.run_async(plan).await
-    }
-
-    /// Async entry point — drive a plan to completion.
-    pub async fn run_async(&self, plan: Plan) -> Result<RunResult> {
         // Enforce the single-plan invariant by construction: at most one plan
         // runs on a RunEngine at a time. `compare_exchange(false → true)` both
         // claims the engine and rejects a *concurrent* `run_async` — e.g. a
@@ -867,6 +884,14 @@ impl RunEngine {
             return Err(BsrsError::State(
                 "a plan is already running on this RunEngine".into(),
             ));
+        }
+        // The options are this run's, so they land only now that it holds
+        // the engine: a rejected caller's md and subs never reach the run in
+        // flight.
+        *self.per_call_md.lock().unwrap() = opts.md;
+        if !opts.subs.is_empty() {
+            let ids: Vec<_> = opts.subs.into_iter().map(|cb| self.subscribe(cb)).collect();
+            self.state.lock().await.temp_subscribers.extend(ids);
         }
         // before_plan hook — fires only once the engine has claimed the run, so
         // it never fires for a rejected concurrent call. `state()` reports
@@ -896,13 +921,6 @@ impl RunEngine {
         // not put a fresh run into the abort/halt path on the very
         // first ctrl-c.
         self.sigint_count.store(0, Ordering::SeqCst);
-        // Migrate any temp subs staged by `run_async_with` into the
-        // engine state register so cleanup picks them up.
-        let staged = std::mem::take(&mut *self.staged_temp_subs.lock().unwrap());
-        if !staged.is_empty() {
-            let mut state = self.state.lock().await;
-            state.temp_subscribers.extend(staged);
-        }
         // Apply registered preprocessors in order — each wraps the
         // plan into a new Plan whose Msgs are filtered/extended.
         let plan = {
@@ -996,10 +1014,10 @@ impl RunEngine {
         for s in staged {
             let _ = s.unstage_dyn().await;
         }
-        self.ctl.is_running.store(false, Ordering::SeqCst);
-        // Clear per-call md so a subsequent `run_async` (without
-        // `run_async_with`) sees an empty per-call register.
+        // Cleared while this run still holds the engine, so the next run's
+        // md, set once it claims it, is never wiped by this one.
         self.per_call_md.lock().unwrap().clear();
+        self.ctl.is_running.store(false, Ordering::SeqCst);
         if let Some(h) = self.after_plan.lock().unwrap().clone() {
             h();
         }
@@ -1024,7 +1042,14 @@ impl RunEngine {
     }
 
     /// Current engine run-state. Bluesky's `RE.state`.
+    ///
+    /// Outside `run_async` the engine is `Idle` whatever its flags say: the
+    /// abort/halt/stop and pause flags belong to a run and are reset only when
+    /// the next one starts, so after an aborted run they still read set.
     pub fn state(&self) -> EngineRunState {
+        if !self.ctl.is_running.load(Ordering::SeqCst) {
+            return EngineRunState::Idle;
+        }
         if self.is_halting.load(Ordering::SeqCst) {
             return EngineRunState::Halting;
         }
@@ -1034,30 +1059,45 @@ impl RunEngine {
         if self.ctl.is_paused.load(Ordering::SeqCst) {
             return EngineRunState::Paused;
         }
-        if self.ctl.is_running.load(Ordering::SeqCst) {
-            return EngineRunState::Running;
-        }
-        EngineRunState::Idle
+        EngineRunState::Running
     }
 
     /// Read the persistent metadata dict (`bluesky.RE.md`). Cheap clone.
     pub fn md(&self) -> HashMap<String, Value> {
-        self.md.lock().unwrap().clone()
+        self.md.lock().unwrap().map.clone()
+    }
+
+    /// Keep `RE.md` in the file at `path` from now on: bluesky's
+    /// `RE.md = PersistentDict(directory)`. `RE.md` becomes what the file
+    /// holds (empty if there is none), and every later change, the
+    /// `scan_id` each run takes included, reaches the file before `RE.md`.
+    pub fn persist_md(&self, path: impl Into<std::path::PathBuf>) -> Result<()> {
+        let file = super::MdFile::new(path);
+        let map = file.load()?;
+        *self.md.lock().unwrap() = Md {
+            map,
+            file: Some(file),
+        };
+        Ok(())
     }
 
     /// Set a single metadata key.
-    pub fn md_set(&self, key: impl Into<String>, value: Value) {
-        self.md.lock().unwrap().insert(key.into(), value);
+    pub fn md_set(&self, key: impl Into<String>, value: Value) -> Result<()> {
+        self.md.lock().unwrap().change(|m| {
+            m.insert(key.into(), value);
+        })
     }
 
     /// Remove a metadata key.
-    pub fn md_remove(&self, key: &str) {
-        self.md.lock().unwrap().remove(key);
+    pub fn md_remove(&self, key: &str) -> Result<()> {
+        self.md.lock().unwrap().change(|m| {
+            m.remove(key);
+        })
     }
 
     /// Replace the entire metadata dict (use with care).
-    pub fn md_replace(&self, md: HashMap<String, Value>) {
-        *self.md.lock().unwrap() = md;
+    pub fn md_replace(&self, md: HashMap<String, Value>) -> Result<()> {
+        self.md.lock().unwrap().change(|m| *m = md)
     }
 
     /// Subscribe a Document callback for *every* document type. Returns a
@@ -3163,6 +3203,28 @@ impl RunEngine {
                 "OpenRun while a previous run is still open".into(),
             ));
         }
+        // Resolve scan_id into the persistent md before the layers are
+        // combined, as bluesky does (run_engine.py:1855): caller-supplied via
+        // Msg wins; else scan_id_source(RE.md) if installed; else
+        // RE.md["scan_id"] + 1. The persistent layer then carries the new
+        // value, so the document names it unless a per-run or per-call layer
+        // names its own.
+        let scan_id = match meta.scan_id {
+            Some(s) => s,
+            None => {
+                let md = self.md();
+                match self.scan_id_source.lock().unwrap().clone() {
+                    Some(s) => s(&md)?,
+                    None => match md.get("scan_id") {
+                        None => 1,
+                        Some(v) => v.as_u64().map(|n| n + 1).ok_or_else(|| {
+                            BsrsError::Plan(format!("RE.md scan_id {v} is not a count"))
+                        })?,
+                    },
+                }
+            }
+        };
+        self.md_set("scan_id", Value::from(scan_id))?;
         // Combine metadata in order of *decreasing* precedence, mirroring
         // bluesky's ChainMap (run_engine.py:1861-1870):
         //   per-call (run_async_with) > per-run (OpenRun extra)
@@ -3170,18 +3232,19 @@ impl RunEngine {
         // Build bottom-up — insert the lowest-precedence source first so the
         // highest-precedence source (per-call) is written last and wins.
         let mut merged: HashMap<String, Value> = {
-            let mut m = self.md.lock().unwrap().clone(); // persistent (lowest)
-                                                         // Computed plan_name overrides persistent but is overridden by the
-                                                         // per-run / per-call layers below. bluesky places its computed
-                                                         // {plan_type, plan_name} above self.md and below msg.kwargs and
-                                                         // _metadata_per_call, so this is an `insert` (overwrite persistent),
-                                                         // not the previous `or_insert` (which left it lowest-precedence).
-                                                         // plan_type: bluesky computes `type(self._plan).__name__`, which is
-                                                         // "generator" for every generator-function plan. bsrs plans are lazy
-                                                         // `Msg` streams — generators — so the faithful value is the constant
-                                                         // "generator"; a plan or caller that wants a different plan_type sets
-                                                         // it via the OpenRun `extra` or per-call md, both inserted after this
-                                                         // and thus higher precedence.
+            // Persistent (lowest).
+            let mut m = self.md();
+            // Computed plan_name overrides persistent but is overridden by the
+            // per-run / per-call layers below. bluesky places its computed
+            // {plan_type, plan_name} above self.md and below msg.kwargs and
+            // _metadata_per_call, so this is an `insert` (overwrite persistent),
+            // not the previous `or_insert` (which left it lowest-precedence).
+            // plan_type: bluesky computes `type(self._plan).__name__`, which is
+            // "generator" for every generator-function plan. bsrs plans are lazy
+            // `Msg` streams — generators — so the faithful value is the constant
+            // "generator"; a plan or caller that wants a different plan_type sets
+            // it via the OpenRun `extra` or per-call md, both inserted after this
+            // and thus higher precedence.
             m.insert("plan_type".into(), Value::String("generator".into()));
             if let Some(ref pn) = meta.plan_name {
                 m.insert("plan_name".into(), Value::String(pn.clone()));
@@ -3200,36 +3263,6 @@ impl RunEngine {
             }
             m
         };
-        // Resolve scan_id: caller-supplied via Msg wins; else
-        // scan_id_source if installed; else auto-increment counter.
-        let scan_id = match meta.scan_id {
-            Some(s) => {
-                self.scan_id.store(s, Ordering::SeqCst);
-                Some(s)
-            }
-            None => {
-                let src = self.scan_id_source.lock().unwrap().clone();
-                match src {
-                    Some(s) => Some(s(&merged)?),
-                    None => Some(self.scan_id.fetch_add(1, Ordering::SeqCst) + 1),
-                }
-            }
-        };
-        if let Some(scan_id) = scan_id {
-            merged
-                .entry("scan_id".into())
-                .or_insert(Value::from(scan_id));
-            // Persist the resolved scan_id back into RE.md so a custom
-            // `scan_id_source` reading `md["scan_id"]` sees the last-used value
-            // on the next run, and external persisters of RE.md observe the
-            // current counter (bluesky `run_engine.py:1855`:
-            // `self.md["scan_id"] = scan_id_source(self.md)`).
-            self.md
-                .lock()
-                .unwrap()
-                .insert("scan_id".into(), Value::from(scan_id));
-        }
-        let mut start_doc = RunBundle::start(scan_id, None);
         // Validator hook.
         if let Some(v) = self.md_validator.lock().unwrap().clone() {
             v(&merged)?;
@@ -3238,9 +3271,14 @@ impl RunEngine {
         if let Some(n) = self.md_normalizer.lock().unwrap().clone() {
             merged = n(merged)?;
         }
-        for (k, v) in merged {
-            start_doc.extra.insert(k, v);
+        // The md is final. Its scan_id moves into the typed field: `extra` is
+        // flattened beside it, so a copy left there serialises the key twice.
+        let typed = merged.get("scan_id").and_then(Value::as_u64);
+        if typed.is_some() {
+            merged.remove("scan_id");
         }
+        let mut start_doc = RunBundle::start(typed, None);
+        start_doc.extra.extend(merged);
         let bundle = Arc::new(RunBundle::open(&start_doc));
         let uid = start_doc.uid.clone();
         self.broadcast(&Document::Start(start_doc)).await?;

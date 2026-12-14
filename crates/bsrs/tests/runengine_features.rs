@@ -17,7 +17,7 @@ use bsrs::backends::soft::SoftDetector;
 use bsrs::callbacks::CapturingSink;
 use bsrs::core::msg::{Msg, ReadableObj};
 use bsrs::core::plan::{plan_box, Plan};
-use bsrs::engine::EngineRunState;
+use bsrs::engine::{EngineRunState, RunOptions};
 use bsrs::event_model::{DocFilter, Document};
 use bsrs::prelude::*;
 use serde_json::Value;
@@ -106,8 +106,9 @@ async fn state_idle_after_construction() {
 async fn md_persistent_appears_in_runstart() {
     let sink = Arc::new(CapturingSink::new());
     let re = RunEngine::new(vec![sink.clone() as Arc<dyn DocumentSink>]);
-    re.md_set("operator", Value::String("alice".into()));
-    re.md_set("beamline", Value::String("BL-7".into()));
+    re.md_set("operator", Value::String("alice".into()))
+        .unwrap();
+    re.md_set("beamline", Value::String("BL-7".into())).unwrap();
 
     re.run_async(one_count_plan()).await.unwrap();
 
@@ -147,6 +148,153 @@ async fn scan_id_auto_increments() {
     // Strictly monotonic.
     assert!(starts[0] < starts[1]);
     assert!(starts[1] < starts[2]);
+}
+
+/// The second run's start document names `scan_id` once, with its own value:
+/// the first run's id, written back to RE.md, must not ride along in `extra`.
+#[tokio::test]
+async fn a_later_runs_start_names_its_own_scan_id_once() {
+    let sink = Arc::new(CapturingSink::new());
+    let re = RunEngine::new(vec![sink.clone() as Arc<dyn DocumentSink>]);
+
+    re.run_async(one_count_plan()).await.unwrap();
+    re.run_async(one_count_plan()).await.unwrap();
+
+    let docs = sink.snapshot().await;
+    let second = docs
+        .iter()
+        .filter_map(|d| match d {
+            Document::Start(s) => Some(s),
+            _ => None,
+        })
+        .nth(1)
+        .expect("a second start");
+    let json = serde_json::to_string(second).unwrap();
+    assert_eq!(json.matches("\"scan_id\"").count(), 1, "{json}");
+    let read: Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(read["scan_id"], 2, "{json}");
+}
+
+fn start_scan_ids(docs: &[Document]) -> Vec<Option<u64>> {
+    docs.iter()
+        .filter_map(|d| match d {
+            Document::Start(s) => Some(s.scan_id),
+            _ => None,
+        })
+        .collect()
+}
+
+/// An engine over the same RE.md file as one before it, as after a daemon
+/// restart, numbers its first run after the earlier engine's last.
+#[tokio::test]
+async fn a_restarted_engine_numbers_its_run_after_the_last() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("metadata.json");
+
+    let sink = Arc::new(CapturingSink::new());
+    let re = RunEngine::new(vec![sink.clone() as Arc<dyn DocumentSink>]);
+    re.persist_md(&path).unwrap();
+    re.run_async(one_count_plan()).await.unwrap();
+    re.run_async(one_count_plan()).await.unwrap();
+    assert_eq!(start_scan_ids(&sink.snapshot().await), [Some(1), Some(2)]);
+    drop(re);
+
+    let sink = Arc::new(CapturingSink::new());
+    let re = RunEngine::new(vec![sink.clone() as Arc<dyn DocumentSink>]);
+    re.persist_md(&path).unwrap();
+    re.run_async(one_count_plan()).await.unwrap();
+    assert_eq!(start_scan_ids(&sink.snapshot().await), [Some(3)]);
+}
+
+/// RE.md's scan_id is the only count of runs: setting it, as bluesky's
+/// `RE.md["scan_id"] = 41`, numbers the next run 42.
+#[tokio::test]
+async fn a_scan_id_set_in_md_numbers_the_next_run() {
+    let sink = Arc::new(CapturingSink::new());
+    let re = RunEngine::new(vec![sink.clone() as Arc<dyn DocumentSink>]);
+    re.run_async(one_count_plan()).await.unwrap();
+    re.md_set("scan_id", Value::from(41)).unwrap();
+    re.run_async(one_count_plan()).await.unwrap();
+    assert_eq!(start_scan_ids(&sink.snapshot().await), [Some(1), Some(42)]);
+}
+
+/// A scan_id the file cannot take opens no run: no start document goes out,
+/// and RE.md keeps what it had.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_scan_id_the_file_cannot_take_opens_no_run() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let sink = Arc::new(CapturingSink::new());
+    let re = RunEngine::new(vec![sink.clone() as Arc<dyn DocumentSink>]);
+    re.persist_md(dir.path().join("metadata.json")).unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+    if std::fs::File::create(dir.path().join("probe")).is_ok() {
+        return; // root writes anyway: nothing to observe
+    }
+
+    let ran = re.run_async(one_count_plan()).await;
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let ran = ran.unwrap();
+    assert_eq!(ran.exit_status, "fail", "{ran:?}");
+    assert!(ran.reason.contains("metadata.json"), "{ran:?}");
+    assert!(start_scan_ids(&sink.snapshot().await).is_empty());
+    assert!(re.md().is_empty(), "{:?}", re.md());
+}
+
+/// A `run_async_with` refused because a plan is running leaves that plan
+/// alone: its later runs keep its own md, and the refused subs see none of
+/// its documents.
+#[tokio::test]
+async fn a_refused_run_leaves_the_running_plans_md_and_subs_alone() {
+    let sink = Arc::new(CapturingSink::new());
+    let re = Arc::new(RunEngine::new(vec![sink.clone() as Arc<dyn DocumentSink>]));
+    let between = Arc::new(tokio::sync::Notify::new());
+    let (first_closed, mut first_closed_rx) = tokio::sync::mpsc::unbounded_channel();
+    let wait = between.clone();
+    let plan = plan_box(async_stream::stream! {
+        yield Msg::OpenRun(Default::default());
+        yield Msg::CloseRun { exit_status: "success".into(), reason: None };
+        let _ = first_closed.send(());
+        wait.notified().await;
+        yield Msg::OpenRun(Default::default());
+        yield Msg::CloseRun { exit_status: "success".into(), reason: None };
+    });
+    let md = |token: &str| [("gate_token".to_owned(), Value::from(token))].into();
+    let running = {
+        let re = re.clone();
+        let opts = RunOptions {
+            md: md("A"),
+            subs: vec![],
+        };
+        tokio::spawn(async move { re.run_async_with(plan, opts).await })
+    };
+    first_closed_rx.recv().await.unwrap();
+
+    let seen = Arc::new(AtomicU64::new(0));
+    let count = seen.clone();
+    let refused = RunOptions {
+        md: md("B"),
+        subs: vec![Arc::new(move |_: &Document| {
+            count.fetch_add(1, Ordering::SeqCst);
+        })],
+    };
+    assert!(re.run_async_with(one_count_plan(), refused).await.is_err());
+    between.notify_one();
+    running.await.unwrap().unwrap();
+
+    let tokens: Vec<Value> = sink
+        .snapshot()
+        .await
+        .iter()
+        .filter_map(|d| match d {
+            Document::Start(s) => Some(s.extra["gate_token"].clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(tokens, ["A", "A"]);
+    assert_eq!(seen.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -196,7 +344,7 @@ async fn md_validator_rejects_run() {
             Ok(())
         }
     })));
-    re.md_set("forbidden", Value::Bool(true));
+    re.md_set("forbidden", Value::Bool(true)).unwrap();
 
     let result = re.run_async(one_count_plan()).await.unwrap();
     assert_eq!(
@@ -3756,6 +3904,35 @@ async fn halt_during_sleep_exits_halt() {
     assert_eq!(r.exit_status, "halt");
 }
 
+/// Once an interrupted run has ended the engine is idle, as bluesky's
+/// `RE.state` is: its abort/halt/stop flags stay set until the next run
+/// starts, and a caller that asks whether a plan runs must not read them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_interrupted_run_leaves_the_engine_idle() {
+    for name in ["abort", "halt", "stop"] {
+        let re = Arc::new(RunEngine::new(vec![]));
+        let plan = plan_box(async_stream::stream! {
+            yield Msg::OpenRun(Default::default());
+            yield Msg::Sleep(Duration::from_secs(30));
+            yield Msg::CloseRun { exit_status: "success".into(), reason: None };
+        });
+        let re2 = re.clone();
+        let run = tokio::spawn(async move { re2.run_async(plan).await });
+        wait_for_state(&re, EngineRunState::Running).await;
+        match name {
+            "abort" => re.abort("user abort"),
+            "halt" => re.halt("user halt"),
+            _ => re.stop(),
+        }
+        tokio::time::timeout(Duration::from_secs(5), run)
+            .await
+            .expect("run hung after interrupt")
+            .expect("join failed")
+            .expect("run errored");
+        assert_eq!(re.state(), EngineRunState::Idle, "after {name}");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // `stop`/`abort` are thrown into the plan (bluesky `RequestStop`/`RequestAbort`
 // thrown at the generator's `yield`), so `finalize_wrapper`/`contingency_wrapper`
@@ -3848,6 +4025,72 @@ async fn halt_skips_finalize_cleanup() {
         log.lock().unwrap().is_empty(),
         "PlanHalt lets no cleanup run"
     );
+}
+
+/// A soft motor whose first move never finishes, so a scan parks there; it
+/// keeps every target it was sent.
+struct ParkedOnce {
+    motor: Arc<bsrs::backends::soft::SoftMotor>,
+    targets: StdMutex<Vec<f64>>,
+    parked: StdMutex<Option<bsrs::core::status::StatusSetter>>,
+}
+
+impl bsrs::core::msg::NamedObj for ParkedOnce {
+    fn name(&self) -> &str {
+        "m"
+    }
+}
+
+#[async_trait::async_trait]
+impl bsrs::core::msg::MovableObj for ParkedOnce {
+    async fn set_dyn(&self, value: f64) -> bsrs::core::Status {
+        let first = {
+            let mut targets = self.targets.lock().unwrap();
+            targets.push(value);
+            targets.len() == 1
+        };
+        let moved = bsrs::core::msg::MovableObj::set_dyn(self.motor.as_ref(), value).await;
+        if !first {
+            return moved;
+        }
+        let (status, setter) = bsrs::core::Status::new();
+        *self.parked.lock().unwrap() = Some(setter);
+        status
+    }
+}
+
+#[async_trait::async_trait]
+impl bsrs::core::msg::LocatableObj for ParkedOnce {
+    async fn locate_dyn(
+        &self,
+    ) -> Result<bsrs::core::msg::DynLocation, bsrs::core::error::BsrsError> {
+        bsrs::core::msg::LocatableObj::locate_dyn(self.motor.as_ref()).await
+    }
+}
+
+// An aborted rel_scan still puts its motor back where it started, as every
+// other relative plan does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_aborted_rel_scan_returns_its_motor_to_the_start() {
+    use bsrs::core::msg::LocatableObj;
+    let soft = Arc::new(bsrs::backends::soft::SoftMotor::new("m", Some(5.0)));
+    let motor = Arc::new(ParkedOnce {
+        motor: soft.clone(),
+        targets: StdMutex::new(Vec::new()),
+        parked: StdMutex::new(None),
+    });
+    let plan = bsrs::plans::rel_scan(
+        vec![SoftDetector::new("det") as Arc<dyn ReadableObj>],
+        motor.clone() as Arc<dyn LocatableObj>,
+        soft.clone() as Arc<dyn ReadableObj>,
+        -1.0,
+        1.0,
+        3,
+    );
+    let r = interrupt_running(plan, |re| re.abort("user abort")).await;
+    assert_eq!(r.exit_status, "abort", "{r:?}");
+    assert_eq!(*motor.targets.lock().unwrap(), [4.0, 5.0]);
+    assert_eq!(soft.locate_dyn().await.unwrap().readback, 5.0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

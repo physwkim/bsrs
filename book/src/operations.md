@@ -32,8 +32,8 @@ Environment=EPICS_CA_ADDR_LIST=192.168.50.255
 Environment=EPICS_CA_AUTO_ADDR_LIST=NO
 Environment=RUST_LOG=info,bsrs_qs=debug
 ExecStart=/usr/local/bin/bsrs qs-manager \
-            --control   tcp://*:60615 \
-            --documents tcp://*:60625 \
+            --control   tcp://127.0.0.1:60615 \
+            --documents tcp://127.0.0.1:60625 \
             --metrics   127.0.0.1:9090
 Restart=on-failure
 RestartSec=2

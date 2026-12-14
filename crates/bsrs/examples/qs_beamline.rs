@@ -35,11 +35,13 @@ async fn main() -> bsrs::core::error::Result<()> {
     reg.register_readable("det2", det2 as Arc<dyn ReadableObj>);
     reg.register_plan_count("count");
 
-    println!("[bsrs-qs] starting on tcp://*:60615 (control), tcp://*:60625 (documents)");
+    println!(
+        "[bsrs-qs] starting on tcp://127.0.0.1:60615 (control), tcp://127.0.0.1:60625 (documents)"
+    );
 
     Server::builder()
-        .control_address("tcp://*:60615")
-        .document_address("tcp://*:60625")
+        .control_address("tcp://127.0.0.1:60615")
+        .document_address("tcp://127.0.0.1:60625")
         .registry(reg)
         .build()?
         .run_async()

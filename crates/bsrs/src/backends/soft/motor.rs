@@ -84,6 +84,9 @@ impl NamedObj for SoftMotor {
             "connected": true,
         })
     }
+    fn simulated(&self) -> bool {
+        true
+    }
 }
 
 #[async_trait]

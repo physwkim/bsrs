@@ -22,6 +22,7 @@ use crate::qs::methods::{err, QsRequest};
 use crate::qs::permissions::Permissions;
 use crate::qs::queue::{PlanQueue, QueuedItem};
 use crate::qs::registry::Registry;
+use crate::qs::request_pub::RequestPublisher;
 use crate::qs::state::{EState, EngineState};
 use crate::qs::task_slot::QueueTaskSlot;
 use crate::qs::tasks::TaskTracker;
@@ -29,6 +30,8 @@ use crate::qs::tasks::TaskTracker;
 /// Top-level dispatch entry. Returns a flat bluesky-queueserver response dict.
 /// When `manager_stop` is called, `stop_requested` is set to `true`; the
 /// caller (rep_loop) must check this after sending the response and exit.
+/// Every request the RBAC gate admits is published with its response on
+/// `request_pub`; a denied request is not.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn dispatch(
     rt: &tokio::runtime::Handle,
@@ -45,19 +48,61 @@ pub(crate) fn dispatch(
     checkpoint_hook: Option<CheckpointHook>,
     environment_hook: Option<Arc<dyn EnvironmentHook>>,
     stop_requested: Arc<AtomicBool>,
+    request_pub: Option<&RequestPublisher>,
 ) -> Value {
-    let m = req.method.as_str();
-
     #[cfg(feature = "metrics")]
-    crate::qs::metrics::rpc_call(m);
+    crate::qs::metrics::rpc_call(&req.method);
 
     // RBAC gate: classify the method and check the caller's group.
     let group = permissions.resolve_group(&req.params);
-    if let Err(reason) = permissions.check(m, &req.params, &group) {
+    if let Err(reason) = permissions.check(&req.method, &req.params, &group) {
         #[cfg(feature = "metrics")]
-        crate::qs::metrics::rpc_error(m);
+        crate::qs::metrics::rpc_error(&req.method);
         return err(reason);
     }
+    let resp = dispatch_admitted(
+        rt,
+        req,
+        registry,
+        queue,
+        state,
+        engine,
+        document_sink,
+        queue_task,
+        permissions,
+        lua_evaluator,
+        task_tracker,
+        checkpoint_hook,
+        environment_hook,
+        stop_requested,
+        &group,
+    );
+    if let Some(p) = request_pub {
+        p.publish(req, &group, &resp);
+    }
+    resp
+}
+
+/// The method table, for a request the RBAC gate admitted as `group`.
+#[allow(clippy::too_many_arguments)]
+fn dispatch_admitted(
+    rt: &tokio::runtime::Handle,
+    req: &QsRequest,
+    registry: Arc<Registry>,
+    queue: Arc<StdMutex<PlanQueue>>,
+    state: Arc<StdMutex<EngineState>>,
+    engine: Arc<Mutex<Option<Arc<RunEngine>>>>,
+    document_sink: Option<Arc<dyn DocumentSink>>,
+    queue_task: Arc<QueueTaskSlot>,
+    permissions: Arc<Permissions>,
+    lua_evaluator: Option<Arc<dyn LuaEvaluator>>,
+    task_tracker: Arc<TaskTracker>,
+    checkpoint_hook: Option<CheckpointHook>,
+    environment_hook: Option<Arc<dyn EnvironmentHook>>,
+    stop_requested: Arc<AtomicBool>,
+    group: &str,
+) -> Value {
+    let m = req.method.as_str();
 
     // Lock check: any method that mutates queue / environment is gated
     // by lock state (mirrors bluesky's lock semantics).
@@ -68,8 +113,8 @@ pub(crate) fn dispatch(
     match m {
         // -- info ---------------------------------------------------------
         // ping returns the full status dict (ref: manager.py:1888 calls _status_handler).
-        "ping" => status_response(&state, &queue, &engine, rt),
-        "status" => status_response(&state, &queue, &engine, rt),
+        "ping" => status_response(&registry, &state, &queue, &engine, rt),
+        "status" => status_response(&registry, &state, &queue, &engine, rt),
         "config_get" => json!({
             "success": true,
             "msg": "",
@@ -91,7 +136,7 @@ pub(crate) fn dispatch(
         "plans_allowed" => {
             let all_names = registry.plan_names();
             let allowed: Vec<String> = permissions
-                .filter_plans_for_group(&group, &all_names)
+                .filter_plans_for_group(group, &all_names)
                 .into_iter()
                 .cloned()
                 .collect();
@@ -112,7 +157,7 @@ pub(crate) fn dispatch(
         "devices_allowed" => {
             let all_names = registry.device_names();
             let allowed: Vec<String> = permissions
-                .filter_devices_for_group(&group, &all_names)
+                .filter_devices_for_group(group, &all_names)
                 .into_iter()
                 .cloned()
                 .collect();
@@ -260,17 +305,15 @@ pub(crate) fn dispatch(
             state.lock().unwrap().pause_pending = false;
             re_with(&engine, rt, |re| re.resume())
         }
-        "re_abort" => {
+        "re_abort" => re_running(&engine, rt, "re_abort", |re| {
+            re.abort("user abort");
             state.lock().unwrap().pause_pending = false;
-            re_with(&engine, rt, |re| {
-                re.abort("user abort");
-            })
-        }
-        "re_halt" => {
+        }),
+        "re_halt" => re_running(&engine, rt, "re_halt", |re| {
+            re.halt("user halt");
             state.lock().unwrap().pause_pending = false;
-            re_with(&engine, rt, |re| re.halt("user halt"))
-        }
-        "re_stop" => re_with(&engine, rt, |re| re.stop()),
+        }),
+        "re_stop" => re_running(&engine, rt, "re_stop", |re| re.stop()),
         "re_runs" => re_runs(&state, &req.params),
         "re_metadata" => re_metadata(&engine, rt, &req.params),
 
@@ -287,10 +330,7 @@ pub(crate) fn dispatch(
         }
         "unlock" => lock_release(&state, &req.params),
 
-        // -- bluesky-queueserver wire compat: many clients always
-        //    call these even when the server side does the work
-        //    synchronously. Return a "completed / no-op" shape so
-        //    naive clients don't error.
+        // -- the tasks lua_eval and function_execute start ----------------
         "task_status" => {
             let uid = req
                 .params
@@ -299,10 +339,10 @@ pub(crate) fn dispatch(
                 .unwrap_or("");
             // Per-task RBAC: if the originating method was Admin
             // class, only admin callers may poll the result.
-            if let Err(reason) = check_task_access(uid, &group, &task_tracker, &permissions) {
+            if let Err(reason) = check_task_access(uid, group, &task_tracker, &permissions) {
                 return err(reason);
             }
-            let status = task_tracker.status(uid).unwrap_or("completed");
+            let status = task_tracker.status(uid).unwrap_or("not_found");
             json!({
                 "success": true,
                 "msg": "",
@@ -316,34 +356,38 @@ pub(crate) fn dispatch(
                 .get("task_uid")
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            if let Err(reason) = check_task_access(uid, &group, &task_tracker, &permissions) {
+            if let Err(reason) = check_task_access(uid, group, &task_tracker, &permissions) {
                 return err(reason);
             }
-            let status = task_tracker.status(uid).unwrap_or("completed");
-            let (success, return_value, traceback) = match task_tracker.result(uid) {
-                Some(r) => (
-                    r.is_success(),
-                    r.return_value.map(Value::String).unwrap_or(Value::Null),
-                    r.error.unwrap_or_default(),
-                ),
-                None => (true, Value::Null, String::new()),
+            // An unknown or evicted task is `not_found` with an empty
+            // result, as bluesky-queueserver answers, never a success.
+            let Some(status) = task_tracker.status(uid) else {
+                return json!({
+                    "success": true,
+                    "msg": "",
+                    "status": "not_found",
+                    "task_uid": uid,
+                    "result": {},
+                });
             };
-            let stdout = task_tracker
-                .result(uid)
-                .map(|r| r.stdout)
-                .unwrap_or_default();
+            let result = match task_tracker.result(uid) {
+                Some(r) => json!({
+                    "success": r.is_success(),
+                    "return_value": r.return_value.map(Value::String).unwrap_or(Value::Null),
+                    "traceback": r.error.unwrap_or_default(),
+                    "stdout": r.stdout,
+                    "msg": "",
+                    "task_uid": uid,
+                }),
+                // Still running: nothing is known of its end.
+                None => json!({ "task_uid": uid }),
+            };
             json!({
                 "success": true,
                 "msg": "",
                 "status": status,
-                "result": {
-                    "return_value": return_value,
-                    "traceback": traceback,
-                    "stdout": stdout,
-                    "msg": "",
-                    "success": success,
-                    "task_uid": uid,
-                },
+                "task_uid": uid,
+                "result": result,
             })
         }
         "lua_eval" => {
@@ -352,6 +396,10 @@ pub(crate) fn dispatch(
                 None => {
                     return err("lua_eval: missing string param 'source'");
                 }
+            };
+            let meta = match cell_meta(req.params.get("meta")) {
+                Some(m) => m,
+                None => return err("lua_eval: 'meta' must be an object"),
             };
             // Sanity-bound the input. A malicious or buggy client
             // sending tens of MB of Lua source would otherwise pin
@@ -382,7 +430,7 @@ pub(crate) fn dispatch(
                 // (mlua bug, OOM, etc.) doesn't leave the task
                 // stuck in `Running` forever.
                 use futures::FutureExt;
-                let result = match std::panic::AssertUnwindSafe(ev.eval(&src))
+                let result = match std::panic::AssertUnwindSafe(ev.eval_cell(&src, meta))
                     .catch_unwind()
                     .await
                 {
@@ -428,10 +476,11 @@ pub(crate) fn dispatch(
         "function_execute" => {
             function_execute(rt, &req.params, &lua_evaluator, &task_tracker, &state)
         }
+        "kernel_interrupt" => kernel_interrupt(rt, &req.params, &lua_evaluator, &state, &engine),
 
         // -- not-implemented stubs (registered so clients see the method
         //    name but get a defined error). --------------------------------
-        "permissions_set" | "script_upload" | "kernel_interrupt" | "manager_kill" => err(format!(
+        "permissions_set" | "script_upload" | "manager_kill" => err(format!(
             "method '{m}' is registered but not implemented in bsrs-qs \
                  (bluesky-queueserver-only feature)"
         )),
@@ -442,6 +491,57 @@ pub(crate) fn dispatch(
 }
 
 // -- helpers ----------------------------------------------------------------
+
+/// `kernel_interrupt` (ref: manager.py `_kernel_interrupt_send`): ^C to the
+/// Lua interpreter, which stops the `lua_eval` or `function_execute` eval
+/// running in it. A running eval is interrupted only with
+/// `interrupt_task`, as bluesky-queueserver's foreground task is. A queue
+/// plan is not the interpreter's: `re_pause` / `re_abort` stop it, so the
+/// request is refused while one runs, with `interrupt_plan` or without.
+fn kernel_interrupt(
+    rt: &tokio::runtime::Handle,
+    params: &Value,
+    lua_evaluator: &Option<Arc<dyn LuaEvaluator>>,
+    state: &Arc<StdMutex<EngineState>>,
+    engine: &Arc<Mutex<Option<Arc<RunEngine>>>>,
+) -> Value {
+    const PARAMS: [&str; 3] = ["lock_key", "interrupt_task", "interrupt_plan"];
+    if let Some(bad) = params
+        .as_object()
+        .and_then(|p| p.keys().find(|k| !PARAMS.contains(&k.as_str())))
+    {
+        return err(format!("kernel_interrupt: unsupported parameter {bad:?}"));
+    }
+    let flag = |name: &str| params.get(name).and_then(Value::as_bool).unwrap_or(false);
+    let refused = |why: &str| err(format!("Failed to interrupt the Lua interpreter: {why}"));
+    let Some(ev) = lua_evaluator else {
+        return refused("this bsrs-qs build has no Lua evaluator");
+    };
+    let Some(re) = rt.block_on(engine.lock()).as_ref().map(|re| re.state()) else {
+        return refused("worker environment does not exist");
+    };
+    // The manager stays `ExecutingQueue` while the engine is paused.
+    let plan_running = state.lock().unwrap().state == Some(EState::ExecutingQueue)
+        && re != crate::engine::EngineRunState::Paused;
+    if plan_running {
+        return refused(if flag("interrupt_plan") {
+            "a plan is not interrupted this way; re_pause or re_abort stops it"
+        } else {
+            "not allowed to interrupt running plan"
+        });
+    }
+    if !flag("interrupt_task") {
+        return refused(if ev.running() {
+            "not allowed to interrupt running task"
+        } else {
+            "no running cell"
+        });
+    }
+    if !ev.interrupt() {
+        return refused("no running cell");
+    }
+    json!({"success": true, "msg": ""})
+}
 
 /// Synthesize a Lua call `name(arg1, arg2, ..., {kwarg1=v1, ...})`.
 /// Positional args from `args` array come first; keyword args from
@@ -469,6 +569,17 @@ fn lua_source_for_function(name: &str, args: &Value, kwargs: &Value) -> String {
         }
     }
     format!("return {}({})", name, parts.join(","))
+}
+
+/// The run metadata a code request gives every run its cell starts, as a
+/// plan item's `meta`: empty when absent, `None` when not an object, which
+/// the request is refused for rather than its runs going out unmarked.
+fn cell_meta(meta: Option<&Value>) -> Option<std::collections::HashMap<String, Value>> {
+    match meta {
+        None | Some(Value::Null) => Some(Default::default()),
+        Some(Value::Object(m)) => Some(m.iter().map(|(k, v)| (k.clone(), v.clone())).collect()),
+        Some(_) => None,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -502,6 +613,10 @@ fn function_execute(
         .get("kwargs")
         .cloned()
         .unwrap_or(Value::Object(Default::default()));
+    let meta = match cell_meta(item.get("meta")) {
+        Some(m) => m,
+        None => return err("function_execute: item.meta must be an object"),
+    };
     let run_in_background = params
         .get("run_in_background")
         .and_then(|v| v.as_bool())
@@ -536,7 +651,7 @@ fn function_execute(
     state.lock().unwrap().worker_background_tasks += 1;
     rt.spawn(async move {
         use futures::FutureExt;
-        let result = match std::panic::AssertUnwindSafe(ev.eval(&src))
+        let result = match std::panic::AssertUnwindSafe(ev.eval_cell(&src, meta))
             .catch_unwind()
             .await
         {
@@ -663,6 +778,7 @@ fn hash_key(k: &str) -> u64 {
 }
 
 fn status_response(
+    registry: &Registry,
     state: &Arc<StdMutex<EngineState>>,
     queue: &Arc<StdMutex<PlanQueue>>,
     engine: &Arc<Mutex<Option<Arc<RunEngine>>>>,
@@ -670,13 +786,9 @@ fn status_response(
 ) -> Value {
     let q = queue.lock().unwrap();
     let st = state.lock().unwrap().clone();
-    let (env_exists, engine_paused) = {
-        let e_guard = rt.block_on(engine.lock());
-        let paused = e_guard
-            .as_ref()
-            .is_some_and(|re| re.state() == crate::engine::EngineRunState::Paused);
-        (e_guard.is_some(), paused)
-    };
+    let re = rt.block_on(engine.lock()).as_ref().map(|re| re.state());
+    let env_exists = re.is_some();
+    let engine_paused = re == Some(crate::engine::EngineRunState::Paused);
     // The engine owns pause truth: the manager-side `EState` stays
     // `ExecutingQueue` while `run_async` is parked at the pause gate, so
     // "paused" is derived live from the engine instead of duplicating the
@@ -686,13 +798,6 @@ fn status_response(
         EState::Paused.as_str()
     } else {
         st.state.map(|s| s.as_str()).unwrap_or("environment_closed")
-    };
-    let re_state = if paused_mid_run {
-        EState::Paused.as_str().to_string()
-    } else if env_exists {
-        st.state.map(|s| s.as_str()).unwrap_or("idle").to_string()
-    } else {
-        "null".to_string()
     };
     json!({
         "success": true,
@@ -708,13 +813,17 @@ fn status_response(
         "running_item_name": st.current_item.as_ref().map(|i| &i.name),
         "plans_run": st.plans_run,
         "plans_failed": st.plans_failed,
-        "re_state": re_state,
+        // The engine's own state, as bluesky-queueserver reports its RE's:
+        // `None` with no environment.
+        "re_state": re.map(|s| s.as_str()),
         "worker_environment_exists": env_exists,
         "worker_environment_state": if env_exists { "idle" } else { "closed" },
         "queue_stop_pending": st.queue_stop_pending,
         // A landed pause is no longer pending.
         "pause_pending": st.pause_pending && !paused_mid_run,
         "worker_background_tasks": st.worker_background_tasks,
+        // Every registered device is simulated; a bsrs extension.
+        "devices_simulated": registry.devices_simulated(),
         "queue_autostart_enabled": st.queue_autostart_enabled,
         "plan_queue_mode": st.queue_mode,
         "plan_queue_uid": q.queue_uid(),
@@ -929,7 +1038,10 @@ fn queue_item_add(
             if registry.plan(&name).is_none() {
                 return err(format!("unknown plan: {name}"));
             }
-            QueuedItem::plan(name, item)
+            match QueuedItem::plan(name, item) {
+                Ok(q) => q,
+                Err(e) => return err(e),
+            }
         }
         "instruction" => {
             if name != "queue_stop" {
@@ -1008,13 +1120,18 @@ fn queue_item_add_batch(
             .and_then(|v| v.as_str())
             .map(str::to_string);
         match name {
-            Some(n) if registry.plan(&n).is_some() => {
-                let mut qi = QueuedItem::plan(n, item.clone());
-                qi.user = batch_user.clone();
-                qi.user_group = batch_user_group.clone();
-                prepared.push(qi);
-                results.push(json!({"success": true, "msg": ""}));
-            }
+            Some(n) if registry.plan(&n).is_some() => match QueuedItem::plan(n, item.clone()) {
+                Ok(mut qi) => {
+                    qi.user = batch_user.clone();
+                    qi.user_group = batch_user_group.clone();
+                    prepared.push(qi);
+                    results.push(json!({"success": true, "msg": ""}));
+                }
+                Err(e) => {
+                    results.push(json!({"success": false, "msg": e}));
+                    had_error = true;
+                }
+            },
             Some(n) => {
                 results.push(json!({"success": false, "msg": format!("unknown plan: {n}")}));
                 had_error = true;
@@ -1092,8 +1209,11 @@ fn queue_item_update(queue: &Arc<StdMutex<PlanQueue>>, params: &Value) -> Value 
         .get("replace")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    let new_item = match QueuedItem::plan(name, item) {
+        Ok(q) => q,
+        Err(e) => return err(e),
+    };
     let mut q = queue.lock().unwrap();
-    let new_item = QueuedItem::plan(name, item);
     let result = if replace {
         q.replace_at_uid(&uid, new_item)
     } else {
@@ -1157,12 +1277,9 @@ fn queue_item_remove(queue: &Arc<StdMutex<PlanQueue>>, params: &Value) -> Value 
 }
 
 fn queue_item_remove_batch(queue: &Arc<StdMutex<PlanQueue>>, params: &Value) -> Value {
-    let uids = match params.get("uids").and_then(|v| v.as_array()) {
-        Some(a) => a
-            .iter()
-            .filter_map(|v| v.as_str().map(String::from))
-            .collect::<Vec<_>>(),
-        None => return err("missing 'uids' array"),
+    let uids = match batch_uids(params) {
+        Ok(uids) => uids,
+        Err(e) => return err(e),
     };
     let mut removed = Vec::new();
     {
@@ -1219,13 +1336,26 @@ fn queue_item_move(queue: &Arc<StdMutex<PlanQueue>>, params: &Value) -> Value {
     }
 }
 
+/// A batch call's `uids`; an entry that is not a uid string is refused, not
+/// left out of the batch.
+fn batch_uids(params: &Value) -> Result<Vec<String>, String> {
+    params
+        .get("uids")
+        .and_then(|v| v.as_array())
+        .ok_or("missing 'uids' array")?
+        .iter()
+        .map(|v| {
+            v.as_str()
+                .map(String::from)
+                .ok_or_else(|| format!("uids: {v} is not a uid"))
+        })
+        .collect()
+}
+
 fn queue_item_move_batch(queue: &Arc<StdMutex<PlanQueue>>, params: &Value) -> Value {
-    let uids: Vec<String> = match params.get("uids").and_then(|v| v.as_array()) {
-        Some(a) => a
-            .iter()
-            .filter_map(|v| v.as_str().map(String::from))
-            .collect(),
-        None => return err("missing 'uids' array"),
+    let uids = match batch_uids(params) {
+        Ok(uids) => uids,
+        Err(e) => return err(e),
     };
 
     // Destination — exactly one of pos_dest / before_uid / after_uid (JSON null
@@ -1379,6 +1509,10 @@ fn queue_item_execute(
         Ok(p) => p,
         Err(e) => return err(format!("plan build failed: {e}")),
     };
+    let mut queued = match QueuedItem::plan(name, item) {
+        Ok(q) => q,
+        Err(e) => return err(e),
+    };
     let e_guard = rt.block_on(engine.lock());
     let re = match e_guard.as_ref() {
         Some(r) => r.clone(),
@@ -1399,7 +1533,6 @@ fn queue_item_execute(
         None => return err("cannot execute item: a queue worker is already running"),
     };
     let generation = claim.generation();
-    let mut queued = QueuedItem::plan(name, item);
     queued.user = params
         .get("user")
         .and_then(|v| v.as_str())
@@ -1504,25 +1637,51 @@ fn re_pause(
     rt: &tokio::runtime::Handle,
     params: &Value,
 ) -> Value {
+    use crate::engine::EngineRunState as S;
     let e_guard = rt.block_on(engine.lock());
-    if let Some(re) = e_guard.as_ref() {
-        // Pausing an idle engine would latch is_paused/deferred_pause with
-        // nothing to land on (bluesky-queueserver also rejects re_pause
-        // unless a plan is executing).
-        if re.state() == crate::engine::EngineRunState::Idle {
-            return err("re_pause: no plan is running");
-        }
-        let defer = params
-            .get("option")
-            .and_then(|v| v.as_str())
-            .map(|s| s == "deferred")
-            .unwrap_or(false);
-        re.pause(defer);
-        state.lock().unwrap().pause_pending = true;
-        json!({"success": true, "msg": ""})
-    } else {
-        err("no environment")
+    let Some(re) = e_guard.as_ref() else {
+        return err("no environment");
+    };
+    let defer = params
+        .get("option")
+        .and_then(|v| v.as_str())
+        .map(|s| s == "deferred")
+        .unwrap_or(false);
+    // Only a queue item's running plan can be paused, as bluesky-queueserver
+    // pauses only a `running` engine: a pause with nothing to land on would
+    // leave `pause_pending` set. The check holds the state lock, so the item's
+    // run cannot end between it and the flag: the run's end clears the flag
+    // after this, or this sees the engine idle.
+    let mut st = state.lock().unwrap();
+    match re.state() {
+        S::Running if st.state == Some(EState::ExecutingQueue) => {}
+        S::Running => return err("re_pause: the running plan is not a queue item"),
+        S::Paused => return err("re_pause: the plan is already paused"),
+        S::Aborting | S::Halting => return err("re_pause: the plan is being stopped"),
+        S::Idle => return err("re_pause: no plan is running"),
     }
+    re.pause(defer);
+    st.pause_pending = true;
+    json!({"success": true, "msg": ""})
+}
+
+/// Run `f` on the engine only while a plan runs on it, as bluesky-queueserver
+/// takes an abort, halt or stop only for a plan it is running.
+fn re_running(
+    engine: &Arc<Mutex<Option<Arc<RunEngine>>>>,
+    rt: &tokio::runtime::Handle,
+    method: &str,
+    f: impl FnOnce(&Arc<RunEngine>),
+) -> Value {
+    let e_guard = rt.block_on(engine.lock());
+    let Some(re) = e_guard.as_ref() else {
+        return err("no environment");
+    };
+    if re.state() == crate::engine::EngineRunState::Idle {
+        return err(format!("{method}: no plan is running"));
+    }
+    f(re);
+    json!({"success": true, "msg": ""})
 }
 
 fn re_with(
@@ -1572,7 +1731,9 @@ fn re_metadata(
     if let Some(md_in) = params.get("metadata").and_then(|v| v.as_object()) {
         let merged: std::collections::HashMap<String, Value> =
             md_in.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-        re.md_replace(merged);
+        if let Err(e) = re.md_replace(merged) {
+            return err(e.to_string());
+        }
     }
     json!({
         "success": true,

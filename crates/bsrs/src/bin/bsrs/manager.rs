@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use bsrs::backends::soft::{SoftDetector, SoftMotor};
 use bsrs::core::msg::ReadableObj;
-use bsrs::qs::{Registry, Server};
+use bsrs::engine::md_file::default_path as default_md_path;
+use bsrs::qs::{PersistMetadata, Registry, Server};
 use clap::Args;
 use tokio::sync::Mutex as TMutex;
 
@@ -15,14 +16,20 @@ use bsrs::host::manager_lua::ManagerLuaState;
 #[derive(Args, Debug)]
 pub struct ManagerArgs {
     /// Control REP socket address. Plans and engine commands flow here.
-    #[arg(long, default_value = "tcp://*:60615")]
+    #[arg(long, default_value = "tcp://127.0.0.1:60615")]
     control: String,
 
     /// Document PUB socket address. Bluesky `RemoteDispatcher` connects
     /// here to receive `RunStart` / `EventDescriptor` / `Event` /
     /// `RunStop` documents.
-    #[arg(long, default_value = "tcp://*:60625")]
+    #[arg(long, default_value = "tcp://127.0.0.1:60625")]
     documents: String,
+
+    /// Optional request PUB address. Every request the permission check
+    /// admits is published there (topic `QS_Request`; method, params
+    /// without credentials, api_key fingerprint, group, outcome).
+    #[arg(long)]
+    requests: Option<String>,
 
     /// Register `n` `SoftDetector` instances named `det1`, `det2`, …
     /// Useful for trying out the queueserver workflow without bringing
@@ -59,6 +66,13 @@ pub struct ManagerArgs {
     /// Default: `~/.bsrs/checkpoints.jsonl`.
     #[arg(long)]
     checkpoints: Option<std::path::PathBuf>,
+
+    /// File every environment keeps `RE.md` in, so `scan_id` carries on
+    /// across environment reopens and daemon restarts. Default: a file
+    /// beside the checkpoint journal, named after `--control`, so no two
+    /// daemons share one by default.
+    #[arg(long)]
+    metadata: Option<std::path::PathBuf>,
 
     /// Register a CA-backed motor. Repeatable. Format:
     /// `name=val_pv,rbv_pv` — e.g.
@@ -100,6 +114,9 @@ pub async fn run(args: ManagerArgs) -> i32 {
         reg.register_positioner(&name, motor);
     }
     reg.register_plan_count("count");
+    reg.register_plan_mv("mv");
+    reg.register_plan_scan("scan");
+    reg.register_plan_rel_scan("rel_scan");
 
     // Register CA-backed devices supplied via flags. Bootstrap CA
     // first (sync, off-runtime). Each `--ca-motor name=val:rbv`
@@ -211,12 +228,20 @@ pub async fn run(args: ManagerArgs) -> i32 {
         .registry(reg)
         .engine_slot(engine_slot)
         .lua_evaluator(evaluator)
-        .checkpoint_hook(ckpt_hook);
+        .checkpoint_hook(ckpt_hook)
+        .environment_hook(Arc::new(PersistMetadata(
+            args.metadata
+                .clone()
+                .unwrap_or_else(|| default_md_path(&ckpt_path, &args.control)),
+        )));
     if let Some(addr) = &args.metrics {
         sb = sb.metrics_address(addr);
     }
     if let Some(path) = &args.permissions {
         sb = sb.permissions_path(path.clone());
+    }
+    if let Some(addr) = &args.requests {
+        sb = sb.request_address(addr);
     }
     let server = match sb.build() {
         Ok(s) => s,
@@ -237,6 +262,9 @@ pub async fn run(args: ManagerArgs) -> i32 {
         "bsrs qs-manager listening:\n  control:   {}\n  documents: {}",
         args.control, args.documents
     );
+    if let Some(addr) = server.request_endpoint() {
+        println!("  requests:  {addr}");
+    }
     match server.run_async().await {
         Ok(()) => 0,
         Err(e) => {

@@ -48,9 +48,10 @@ mod table;
 use std::sync::Arc;
 
 use bsrs::core::msg::{LocatableObj, MovableObj, ReadableObj};
+use bsrs::engine::md_file::default_path as default_md_path;
 use bsrs::host::checkpoint_store::{default_path as default_ckpt_path, JsonlCheckpointStore};
 use bsrs::host::manager_lua::ManagerLuaState;
-use bsrs::qs::{Registry, Server};
+use bsrs::qs::{PersistMetadata, Registry, Server};
 use clap::Parser;
 use tokio::sync::Mutex as TMutex;
 
@@ -61,17 +62,23 @@ use tokio::sync::Mutex as TMutex;
 #[command(name = "mini-beamline-qs", version, about, long_about = None)]
 struct Args {
     /// Control REP socket address.
-    #[arg(long, default_value = "tcp://*:60615")]
+    #[arg(long, default_value = "tcp://127.0.0.1:60615")]
     control: String,
 
     /// Document PUB socket address.
-    #[arg(long, default_value = "tcp://*:60625")]
+    #[arg(long, default_value = "tcp://127.0.0.1:60625")]
     documents: String,
 
     /// Optional checkpoint JSONL file. Defaults to
     /// `~/.bsrs/checkpoints.jsonl`.
     #[arg(long)]
     checkpoints: Option<std::path::PathBuf>,
+
+    /// File every environment keeps `RE.md` in, so `scan_id` carries on
+    /// across restarts. Default: a file beside the checkpoint journal,
+    /// named after `--control`, so no two daemons share one by default.
+    #[arg(long)]
+    metadata: Option<std::path::PathBuf>,
 }
 
 fn main() {
@@ -97,6 +104,9 @@ async fn run(args: Args) -> i32 {
 
     let mut reg = Registry::new();
     reg.register_plan_count("count");
+    reg.register_plan_mv("mv");
+    reg.register_plan_scan("scan");
+    reg.register_plan_rel_scan("rel_scan");
 
     // ---- single-axis CA devices (so plain plans still work) ----
     let ph_mtr = match bsrs::host::ca_devices::CaMotor::connect_async(
@@ -196,6 +206,11 @@ async fn run(args: Args) -> i32 {
         .engine_slot(engine_slot)
         .lua_evaluator(evaluator)
         .checkpoint_hook(ckpt_hook)
+        .environment_hook(Arc::new(PersistMetadata(
+            args.metadata
+                .clone()
+                .unwrap_or_else(|| default_md_path(&ckpt_path, &args.control)),
+        )))
         .build()
     {
         Ok(s) => s,

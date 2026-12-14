@@ -292,12 +292,23 @@ pub mod stubs {
     /// pattern (e.g. sample position + detector distance together). The
     /// single-motor [`mv`] is the one-element case.
     pub fn mv_many(moves: Vec<(Arc<dyn MovableObj>, f64)>) -> Plan {
+        mv_many_with(moves, None, None)
+    }
+
+    /// [`mv_many`] with bluesky's `group` (the name the moves are waited on
+    /// as, `"mv"` when `None`) and `timeout` (the longest the wait may take).
+    pub fn mv_many_with(
+        moves: Vec<(Arc<dyn MovableObj>, f64)>,
+        group: Option<String>,
+        timeout: Option<Duration>,
+    ) -> Plan {
+        let group = group.unwrap_or_else(|| "mv".into());
         plan_box(async_stream::stream! {
             for (motor, value) in &moves {
-                yield Msg::Set { obj: motor.clone(), value: *value, group: Some("mv".into()) };
+                yield Msg::Set { obj: motor.clone(), value: *value, group: Some(group.clone()) };
             }
             // One wait for the whole group — parallel motion, single barrier.
-            yield Msg::Wait { group: "mv".into(), error_on_timeout: true, timeout: None };
+            yield Msg::Wait { group: group.clone(), error_on_timeout: true, timeout };
         })
     }
 
@@ -316,27 +327,19 @@ pub mod stubs {
     /// (`__read_and_stash_a_motor`). The single-motor [`mvr`] is the
     /// one-element case.
     pub fn mvr_many(moves: Vec<(Arc<dyn LocatableObj>, f64)>) -> Plan {
-        plan_box(async_stream::stream! {
-            // Read every setpoint before yielding any Set, so a locate failure
-            // fails the run before any motion begins.
-            let mut targets: Vec<(Arc<dyn MovableObj>, f64)> = Vec::with_capacity(moves.len());
-            for (motor, delta) in moves {
-                let loc = match motor.locate_dyn().await {
-                    Ok(l) => l,
-                    Err(e) => {
-                        // Fail the run cleanly via Msg::Fail rather than
-                        // panicking the plan task. The engine's Fail handler
-                        // closes the run with exit_status="fail".
-                        yield Msg::Fail(format!("mvr({}): locate_dyn failed: {e}", motor.name()));
-                        return;
-                    }
-                };
-                targets.push((motor as Arc<dyn MovableObj>, loc.setpoint + delta));
-            }
-            for (motor, value) in &targets {
-                yield Msg::Set { obj: motor.clone(), value: *value, group: Some("mv".into()) };
-            }
-            yield Msg::Wait { group: "mv".into(), error_on_timeout: true, timeout: None };
+        let motors = moves.iter().map(|(m, _)| m.clone()).collect();
+        preprocessors::from_start_setpoints("mvr", motors, move |starts| {
+            let targets: Vec<(Arc<dyn MovableObj>, f64)> = starts
+                .into_iter()
+                .zip(moves)
+                .map(|((motor, at), (_, delta))| (motor as Arc<dyn MovableObj>, at + delta))
+                .collect();
+            plan_box(async_stream::stream! {
+                for (motor, value) in targets {
+                    yield Msg::Set { obj: motor, value, group: Some("mv".into()) };
+                }
+                yield Msg::Wait { group: "mv".into(), error_on_timeout: true, timeout: None };
+            })
         })
     }
 
@@ -359,17 +362,16 @@ pub mod stubs {
     /// fails the run via `Msg::Fail` rather than degrading a single explicit
     /// set into an absolute move.
     pub fn rel_set(motor: Arc<dyn LocatableObj>, value: f64, group: Option<String>) -> Plan {
-        plan_box(async_stream::stream! {
-            let loc = match motor.locate_dyn().await {
-                Ok(l) => l,
-                Err(e) => {
-                    yield Msg::Fail(format!("rel_set({}): locate_dyn failed: {e}", motor.name()));
-                    return;
+        preprocessors::from_start_setpoints("rel_set", vec![motor], move |starts| {
+            let target = starts[0].1 + value;
+            let movable: Arc<dyn MovableObj> = starts[0].0.clone();
+            plan_box(futures::stream::once(async move {
+                Msg::Set {
+                    obj: movable,
+                    value: target,
+                    group,
                 }
-            };
-            let target = loc.setpoint + value;
-            let movable: Arc<dyn MovableObj> = motor;
-            yield Msg::Set { obj: movable, value: target, group };
+            }))
         })
     }
 
@@ -1406,42 +1408,31 @@ pub fn list_scan_nd(
 }
 
 /// `rel_scan(detectors, motor, start, stop, num)` — like `scan` but
-/// `start`/`stop` are relative to the motor's current position. Caller
-/// supplies `current` (read off the motor before invoking).
+/// `start`/`stop` are relative to the motor's setpoint, read once as the plan
+/// starts; a motor that cannot report it fails the run before it moves.
 ///
-/// After the scan's run closes, the motor is returned to `current`,
-/// mirroring bluesky's `reset_positions_decorator` on `rel_scan`
-/// (`plans.py:1591`). Like bsrs's other plan-level brackets, the reset
-/// runs on normal completion, not after an engine-side abort.
+/// The motor is returned to that setpoint however the scan ends, an abort
+/// included, as bluesky's `reset_positions_decorator` on `rel_scan`
+/// (`plans.py:1591`) does.
 pub fn rel_scan(
     detectors: Vec<Arc<dyn ReadableObj>>,
-    motor: Arc<dyn MovableObj>,
+    motor: Arc<dyn LocatableObj>,
     motor_reader: Arc<dyn ReadableObj>,
-    current: f64,
     start: f64,
     stop: f64,
     num: usize,
 ) -> Plan {
-    let reset_motor = motor.clone();
-    let inner = scan_1d(
-        detectors,
-        motor,
-        motor_reader,
-        current + start,
-        current + stop,
-        num,
-    );
-    plan_box(async_stream::stream! {
-        let mut inner = inner;
-        while let Some(item) = futures::StreamExt::next(&mut inner).await {
-            // Internal Bare-only sub-plan: no `Respond` item to preserve.
-            let (PlanItem::Bare(m) | PlanItem::Respond(m, _)) = item;
-            yield m;
-        }
-        // `current` is the readback the caller snapshotted before the scan;
-        // return the motor there so a relative scan leaves no net motion.
-        yield Msg::Set { obj: reset_motor, value: current, group: Some("reset".into()) };
-        yield Msg::Wait { group: "reset".into(), error_on_timeout: true, timeout: None };
+    preprocessors::from_start_setpoints("rel_scan", vec![motor], move |starts| {
+        let (motor, current) = starts[0].clone();
+        let inner = scan_1d(
+            detectors,
+            motor,
+            motor_reader,
+            current + start,
+            current + stop,
+            num,
+        );
+        preprocessors::reset_to(inner, &starts)
     })
 }
 
@@ -1696,7 +1687,7 @@ fn inner_product_core(
 /// a generalised theta-2theta). `motor1` sweeps `start..stop` relative to its
 /// current setpoint while `motor2` sweeps `start/2..stop/2` relative to its
 /// own; the two move together each step. Built from [`inner_product_scan`]
-/// run through `relative_set_wrapper`.
+/// with every `Set` offset by the setpoints read before either motor moves.
 ///
 /// As with bsrs's other `rel_*` scans, the motors are not returned to their
 /// starting positions afterward (offset-only; bluesky's
@@ -1714,15 +1705,17 @@ pub fn x2x_scan(
 ) -> Plan {
     let m1: Arc<dyn MovableObj> = motor1.clone();
     let m2: Arc<dyn MovableObj> = motor2.clone();
-    let inner = inner_product_scan(
-        detectors,
-        num,
-        vec![
-            (m1, motor1_reader, start, stop),
-            (m2, motor2_reader, start / 2.0, stop / 2.0),
-        ],
-    );
-    preprocessors::relative_set_wrapper(inner, vec![motor1, motor2])
+    preprocessors::from_start_setpoints("x2x_scan", vec![motor1, motor2], move |starts| {
+        let inner = inner_product_scan(
+            detectors,
+            num,
+            vec![
+                (m1, motor1_reader, start, stop),
+                (m2, motor2_reader, start / 2.0, stop / 2.0),
+            ],
+        );
+        preprocessors::offset_from(inner, &starts)
+    })
 }
 
 /// `scan_nd(dets, motors, points)` — visit each row of `points` (shape
@@ -1920,23 +1913,18 @@ pub fn rel_list_grid_scan(
     detectors: Vec<Arc<dyn ReadableObj>>,
     axes: Vec<RelListGridAxis>,
 ) -> Plan {
-    let reset_motors: Vec<Arc<dyn LocatableObj>> = axes.iter().map(|(m, _, _)| m.clone()).collect();
-    let inner = plan_box(async_stream::stream! {
-        let mut abs_axes: Vec<ListGridAxis> = Vec::with_capacity(axes.len());
-        for (motor, reader, points) in axes {
-            let bias = motor.locate_dyn().await.map(|l| l.setpoint).unwrap_or(0.0);
-            let abs_points: Vec<f64> = points.iter().map(|p| *p + bias).collect();
-            let mv: Arc<dyn MovableObj> = motor;
-            abs_axes.push((mv, reader, abs_points));
-        }
-        let mut inner = list_grid_scan(detectors, abs_axes);
-        while let Some(item) = futures::StreamExt::next(&mut inner).await {
-            // Internal Bare-only sub-plan: no `Respond` item to preserve.
-            let (PlanItem::Bare(m) | PlanItem::Respond(m, _)) = item;
-            yield m;
-        }
-    });
-    preprocessors::reset_positions_wrapper(inner, reset_motors)
+    let motors = axes.iter().map(|(m, _, _)| m.clone()).collect();
+    preprocessors::from_start_setpoints("rel_list_grid_scan", motors, move |starts| {
+        let abs_axes: Vec<ListGridAxis> = axes
+            .into_iter()
+            .zip(&starts)
+            .map(|((motor, reader, points), (_, at))| {
+                let motor: Arc<dyn MovableObj> = motor;
+                (motor, reader, points.iter().map(|p| p + at).collect())
+            })
+            .collect();
+        preprocessors::reset_to(list_grid_scan(detectors, abs_axes), &starts)
+    })
 }
 
 /// `spiral_square(dets, x_motor, y_motor, x_center, y_center, x_range,
@@ -2181,21 +2169,14 @@ pub fn rel_list_scan(
     motor_reader: Arc<dyn ReadableObj>,
     points: Vec<f64>,
 ) -> Plan {
-    let reset_motor = motor.clone();
-    let inner = plan_box(async_stream::stream! {
-        let bias = motor.locate_dyn().await
-            .map(|l| l.setpoint)
-            .unwrap_or(0.0);
-        let abs_points: Vec<f64> = points.iter().map(|p| *p + bias).collect();
-        let mv: Arc<dyn MovableObj> = motor;
-        let mut inner = list_scan(detectors, mv, motor_reader, abs_points);
-        while let Some(item) = futures::StreamExt::next(&mut inner).await {
-            // Internal Bare-only sub-plan: no `Respond` item to preserve.
-            let (PlanItem::Bare(m) | PlanItem::Respond(m, _)) = item;
-            yield m;
-        }
-    });
-    preprocessors::reset_positions_wrapper(inner, vec![reset_motor])
+    preprocessors::from_start_setpoints("rel_list_scan", vec![motor], move |starts| {
+        let (motor, at) = starts[0].clone();
+        let abs_points = points.iter().map(|p| p + at).collect();
+        preprocessors::reset_to(
+            list_scan(detectors, motor, motor_reader, abs_points),
+            &starts,
+        )
+    })
 }
 
 /// `rel_grid_scan` — relative variant of `grid_scan`. Both motors are
@@ -2216,26 +2197,24 @@ pub fn rel_grid_scan(
     e2: f64,
     n2: usize,
 ) -> Plan {
-    let reset_motors: Vec<Arc<dyn LocatableObj>> = vec![motor1.clone(), motor2.clone()];
-    let inner = plan_box(async_stream::stream! {
-        let b1 = motor1.locate_dyn().await.map(|l| l.setpoint).unwrap_or(0.0);
-        let b2 = motor2.locate_dyn().await.map(|l| l.setpoint).unwrap_or(0.0);
-        let m1mv: Arc<dyn MovableObj> = motor1;
-        let m2mv: Arc<dyn MovableObj> = motor2;
-        let mut inner = grid_scan(
+    let motors = vec![motor1, motor2];
+    preprocessors::from_start_setpoints("rel_grid_scan", motors, move |starts| {
+        let ((m1, b1), (m2, b2)) = (starts[0].clone(), starts[1].clone());
+        let inner = grid_scan(
             detectors,
-            m1mv, motor1_reader,
-            s1 + b1, e1 + b1, n1,
-            m2mv, motor2_reader,
-            s2 + b2, e2 + b2, n2,
+            m1,
+            motor1_reader,
+            s1 + b1,
+            e1 + b1,
+            n1,
+            m2,
+            motor2_reader,
+            s2 + b2,
+            e2 + b2,
+            n2,
         );
-        while let Some(item) = futures::StreamExt::next(&mut inner).await {
-            // Internal Bare-only sub-plan: no `Respond` item to preserve.
-            let (PlanItem::Bare(m) | PlanItem::Respond(m, _)) = item;
-            yield m;
-        }
-    });
-    preprocessors::reset_positions_wrapper(inner, reset_motors)
+        preprocessors::reset_to(inner, &starts)
+    })
 }
 
 /// `log_scan(detectors, motor, motor_readback, start, stop, num)` —
@@ -2284,9 +2263,10 @@ pub fn rel_log_scan(
     num: usize,
 ) -> Plan {
     let mv: Arc<dyn MovableObj> = motor.clone();
-    let inner = log_scan(detectors, mv, motor_readback, start, stop, num);
-    let rel = preprocessors::relative_set_wrapper(inner, vec![motor.clone()]);
-    preprocessors::reset_positions_wrapper(rel, vec![motor])
+    preprocessors::from_start_setpoints("rel_log_scan", vec![motor], move |starts| {
+        let inner = log_scan(detectors, mv, motor_readback, start, stop, num);
+        preprocessors::reset_to(preprocessors::offset_from(inner, &starts), &starts)
+    })
 }
 
 /// `spiral_fermat(detectors, x_motor, x_reader, y_motor, y_reader,
@@ -2357,8 +2337,8 @@ pub fn spiral_fermat(
 
 /// `rel_spiral(...)` — relative variant of [`spiral`]: the spiral is drawn
 /// around the motors' current setpoints instead of an absolute centre.
-/// Both axis motors are `LocatableObj` so the offsets can be snapshotted
-/// once via `relative_set_wrapper` (bluesky `plans.rel_spiral`).
+/// Both axis motors are `LocatableObj` so their setpoints can be read once,
+/// before either moves (bluesky `plans.rel_spiral`).
 ///
 /// As in bluesky, both motors are returned to their start positions after the
 /// scan (`reset_positions_decorator` over `relative_set_decorator`).
@@ -2380,12 +2360,14 @@ pub fn rel_spiral(
 ) -> Plan {
     let xm: Arc<dyn MovableObj> = x_motor.clone();
     let ym: Arc<dyn MovableObj> = y_motor.clone();
-    let inner = spiral(
-        detectors, xm, x_reader, ym, y_reader, x_start, y_start, x_range, y_range, dr, nth, dr_y,
-        tilt,
-    );
-    let rel = preprocessors::relative_set_wrapper(inner, vec![x_motor.clone(), y_motor.clone()]);
-    preprocessors::reset_positions_wrapper(rel, vec![x_motor, y_motor])
+    let motors = vec![x_motor, y_motor];
+    preprocessors::from_start_setpoints("rel_spiral", motors, move |starts| {
+        let inner = spiral(
+            detectors, xm, x_reader, ym, y_reader, x_start, y_start, x_range, y_range, dr, nth,
+            dr_y, tilt,
+        );
+        preprocessors::reset_to(preprocessors::offset_from(inner, &starts), &starts)
+    })
 }
 
 /// `rel_spiral_square(...)` — relative variant of [`spiral_square`]; the
@@ -2408,11 +2390,14 @@ pub fn rel_spiral_square(
 ) -> Plan {
     let xm: Arc<dyn MovableObj> = x_motor.clone();
     let ym: Arc<dyn MovableObj> = y_motor.clone();
-    let inner = spiral_square(
-        detectors, xm, x_reader, ym, y_reader, x_center, y_center, x_range, y_range, x_num, y_num,
-    );
-    let rel = preprocessors::relative_set_wrapper(inner, vec![x_motor.clone(), y_motor.clone()]);
-    preprocessors::reset_positions_wrapper(rel, vec![x_motor, y_motor])
+    let motors = vec![x_motor, y_motor];
+    preprocessors::from_start_setpoints("rel_spiral_square", motors, move |starts| {
+        let inner = spiral_square(
+            detectors, xm, x_reader, ym, y_reader, x_center, y_center, x_range, y_range, x_num,
+            y_num,
+        );
+        preprocessors::reset_to(preprocessors::offset_from(inner, &starts), &starts)
+    })
 }
 
 /// `rel_spiral_fermat(...)` — relative variant of [`spiral_fermat`]; the
@@ -2437,12 +2422,14 @@ pub fn rel_spiral_fermat(
 ) -> Plan {
     let xm: Arc<dyn MovableObj> = x_motor.clone();
     let ym: Arc<dyn MovableObj> = y_motor.clone();
-    let inner = spiral_fermat(
-        detectors, xm, x_reader, ym, y_reader, x_start, y_start, x_range, y_range, dr, factor,
-        dr_y, tilt,
-    );
-    let rel = preprocessors::relative_set_wrapper(inner, vec![x_motor.clone(), y_motor.clone()]);
-    preprocessors::reset_positions_wrapper(rel, vec![x_motor, y_motor])
+    let motors = vec![x_motor, y_motor];
+    preprocessors::from_start_setpoints("rel_spiral_fermat", motors, move |starts| {
+        let inner = spiral_fermat(
+            detectors, xm, x_reader, ym, y_reader, x_start, y_start, x_range, y_range, dr, factor,
+            dr_y, tilt,
+        );
+        preprocessors::reset_to(preprocessors::offset_from(inner, &starts), &starts)
+    })
 }
 
 /// One flyer of a [`fly`] scan: its `Flyable` (kickoff/complete) paired with the
@@ -2803,42 +2790,23 @@ pub fn rel_adaptive_scan(
     threshold: f64,
 ) -> Plan {
     let signal_field = signal_field.into();
-    let reset_motor = motor.clone();
-    let inner = plan_box(async_stream::stream! {
-        let center = match motor.locate_dyn().await {
-            Ok(loc) => loc.setpoint,
-            Err(e) => {
-                yield Msg::Fail(format!(
-                    "rel_adaptive_scan({}): locate_dyn failed: {e}",
-                    motor.name()
-                ));
-                return;
-            }
-        };
-        let abs_start = center + start_offset;
-        let abs_stop = center + stop_offset;
-        let movable: Arc<dyn MovableObj> = motor;
-        let mut inner = adaptive_scan(
+    preprocessors::from_start_setpoints("rel_adaptive_scan", vec![motor], move |starts| {
+        let (motor, center) = starts[0].clone();
+        let inner = adaptive_scan(
             detectors,
             signal_field,
-            movable,
+            motor,
             motor_reader,
-            abs_start,
-            abs_stop,
+            center + start_offset,
+            center + stop_offset,
             min_step,
             max_step,
             target_delta,
             backstep,
             threshold,
         );
-        use futures::StreamExt;
-        while let Some(item) = inner.next().await {
-            // Internal Bare-only sub-plan: no `Respond` item to preserve.
-            let (PlanItem::Bare(m) | PlanItem::Respond(m, _)) = item;
-            yield m;
-        }
-    });
-    preprocessors::reset_positions_wrapper(inner, vec![reset_motor])
+        preprocessors::reset_to(inner, &starts)
+    })
 }
 
 #[cfg(test)]
@@ -4183,15 +4151,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rel_scan_returns_motor_to_supplied_current() {
-        // current 10, offsets -2..2 over 3 points → absolute targets [8, 10, 12];
-        // the reset epilogue then returns the motor to `current` (10) so the
+    async fn rel_scan_returns_motor_to_its_start() {
+        // start 10, offsets -2..2 over 3 points → absolute targets [8, 10, 12];
+        // the reset epilogue then returns the motor to its start (10) so the
         // relative scan leaves no net motion.
         let motor = Arc::new(FakeMotor {
             name: "m".into(),
-            bias: 0.0,
-        }) as Arc<dyn MovableObj>;
-        let msgs = drain(rel_scan(vec![], motor, rdr("m_rbv"), 10.0, -2.0, 2.0, 3)).await;
+            bias: 10.0,
+        }) as Arc<dyn LocatableObj>;
+        let msgs = drain(rel_scan(vec![], motor, rdr("m_rbv"), -2.0, 2.0, 3)).await;
         let vals = scan_set_values(&msgs);
         assert_eq!(vals.len(), 3, "expected 3 scan Set targets, got {vals:?}");
         for (got, want) in vals.iter().zip([8.0, 10.0, 12.0]) {
@@ -4200,7 +4168,7 @@ mod tests {
         assert_eq!(
             named_reset_sets(&msgs),
             vec![("m".to_string(), 10.0)],
-            "rel_scan must return the motor to the supplied current"
+            "rel_scan must return the motor to its start"
         );
     }
 
@@ -4729,9 +4697,9 @@ mod tests {
     async fn rel_scan_inherits_step_checkpoints() {
         let motor = Arc::new(FakeMotor {
             name: "m".into(),
-            bias: 0.0,
-        }) as Arc<dyn MovableObj>;
-        let msgs = drain(rel_scan(vec![], motor, rdr("m_rbv"), 10.0, -2.0, 2.0, 3)).await;
+            bias: 10.0,
+        }) as Arc<dyn LocatableObj>;
+        let msgs = drain(rel_scan(vec![], motor, rdr("m_rbv"), -2.0, 2.0, 3)).await;
         assert_eq!(
             msgs.iter().filter(|m| matches!(m, Msg::Checkpoint)).count(),
             3,
@@ -5584,5 +5552,266 @@ mod tests {
         ))
         .await;
         assert!(msgs.is_empty(), "num=0 runs no iterations");
+    }
+
+    /// A motor whose setpoint and readback differ, counting `locate_dyn`
+    /// calls; a `lost` one fails every call.
+    struct Placed {
+        name: String,
+        at: Option<DynLocation>,
+        locates: std::sync::atomic::AtomicUsize,
+    }
+
+    impl NamedObj for Placed {
+        fn name(&self) -> &str {
+            &self.name
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl MovableObj for Placed {
+        async fn set_dyn(&self, _value: f64) -> Status {
+            Status::done()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::core::msg::LocatableObj for Placed {
+        async fn locate_dyn(&self) -> Result<DynLocation, crate::core::error::BsrsError> {
+            self.locates
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.at
+                .ok_or_else(|| crate::core::error::BsrsError::Backend("no readback".into()))
+        }
+    }
+
+    fn placed(name: &str, setpoint: f64, readback: f64) -> Arc<Placed> {
+        Arc::new(Placed {
+            name: name.into(),
+            at: Some(DynLocation { setpoint, readback }),
+            locates: Default::default(),
+        })
+    }
+
+    fn lost(name: &str) -> Arc<Placed> {
+        Arc::new(Placed {
+            name: name.into(),
+            at: None,
+            locates: Default::default(),
+        })
+    }
+
+    type RelativePlan = fn(Arc<dyn LocatableObj>, Arc<dyn LocatableObj>) -> Plan;
+
+    /// Every relative plan, built over motors `x` and `y`; the flag says
+    /// whether it moves `y` too.
+    fn relative_plans() -> Vec<(&'static str, bool, RelativePlan)> {
+        vec![
+            ("rel_scan", false, |x, _| {
+                rel_scan(vec![], x, rdr("x_rbv"), -1.0, 1.0, 3)
+            }),
+            ("rel_list_scan", false, |x, _| {
+                rel_list_scan(vec![], x, rdr("x_rbv"), vec![-1.0, 1.0])
+            }),
+            ("rel_grid_scan", true, |x, y| {
+                rel_grid_scan(
+                    vec![],
+                    x,
+                    rdr("x_rbv"),
+                    -1.0,
+                    1.0,
+                    2,
+                    y,
+                    rdr("y_rbv"),
+                    -2.0,
+                    2.0,
+                    2,
+                )
+            }),
+            ("rel_list_grid_scan", true, |x, y| {
+                rel_list_grid_scan(
+                    vec![],
+                    vec![
+                        (x, rdr("x_rbv"), vec![-1.0, 1.0]),
+                        (y, rdr("y_rbv"), vec![-2.0, 2.0]),
+                    ],
+                )
+            }),
+            ("rel_log_scan", false, |x, _| {
+                rel_log_scan(vec![], x, rdr("x_rbv"), 1.0, 100.0, 3)
+            }),
+            ("rel_spiral", true, |x, y| {
+                rel_spiral(
+                    vec![],
+                    x,
+                    rdr("x_rbv"),
+                    y,
+                    rdr("y_rbv"),
+                    0.0,
+                    0.0,
+                    1.0,
+                    1.0,
+                    0.5,
+                    4,
+                    None,
+                    0.0,
+                )
+            }),
+            ("rel_spiral_square", true, |x, y| {
+                rel_spiral_square(
+                    vec![],
+                    x,
+                    rdr("x_rbv"),
+                    y,
+                    rdr("y_rbv"),
+                    0.0,
+                    0.0,
+                    1.0,
+                    1.0,
+                    3,
+                    3,
+                )
+            }),
+            ("rel_spiral_fermat", true, |x, y| {
+                rel_spiral_fermat(
+                    vec![],
+                    x,
+                    rdr("x_rbv"),
+                    y,
+                    rdr("y_rbv"),
+                    0.0,
+                    0.0,
+                    1.0,
+                    1.0,
+                    0.5,
+                    1.0,
+                    None,
+                    0.0,
+                )
+            }),
+            ("rel_adaptive_scan", false, |x, _| {
+                rel_adaptive_scan(
+                    vec![],
+                    "det",
+                    x,
+                    rdr("x_rbv"),
+                    -1.0,
+                    1.0,
+                    0.25,
+                    0.5,
+                    0.1,
+                    false,
+                    0.8,
+                )
+            }),
+            ("x2x_scan", true, |x, y| {
+                x2x_scan(vec![], x, rdr("x_rbv"), y, rdr("y_rbv"), -1.0, 1.0, 3)
+            }),
+            ("mvr", true, |x, y| {
+                stubs::mvr_many(vec![(x, 1.0), (y, 2.0)])
+            }),
+            ("rel_set", false, |x, _| stubs::rel_set(x, 1.0, None)),
+        ]
+    }
+
+    // A relative plan fails before anything moves when a motor cannot report
+    // its setpoint, whether that motor is the first read or a later one.
+    #[tokio::test]
+    async fn no_relative_plan_moves_when_a_setpoint_cannot_be_read() {
+        for (plan, moves_y, build) in relative_plans() {
+            let mut cases: Vec<(Arc<Placed>, Arc<Placed>, &str)> =
+                vec![(lost("x"), placed("y", 20.0, 20.0), "x")];
+            if moves_y {
+                cases.push((placed("x", 10.0, 10.0), lost("y"), "y"));
+            }
+            for (x, y, missing) in cases {
+                let msgs = drain(build(x, y)).await;
+                let why = format!("{plan}({missing}): locate failed: backend error: no readback");
+                assert!(
+                    matches!(msgs.as_slice(), [Msg::Fail(w)] if *w == why),
+                    "{plan} without {missing}: {msgs:?}"
+                );
+            }
+        }
+    }
+
+    // Each motor's setpoint is read once, and both its offset and its return
+    // come from that read, never from the readback.
+    #[tokio::test]
+    async fn every_relative_plan_starts_from_each_setpoint_read_once() {
+        let shifted = |sets: Vec<(String, f64)>| -> Vec<(String, f64)> {
+            sets.into_iter()
+                .map(|(n, v)| {
+                    let base = if n == "x" { 10.0 } else { 20.0 };
+                    (n, v + base)
+                })
+                .collect()
+        };
+        let close = |a: &[(String, f64)], b: &[(String, f64)]| {
+            a.len() == b.len()
+                && a.iter()
+                    .zip(b)
+                    .all(|((na, va), (nb, vb))| na == nb && (va - vb).abs() < 1e-9)
+        };
+        for (plan, moves_y, build) in relative_plans() {
+            let (x, y) = (placed("x", 10.0, 99.0), placed("y", 20.0, 99.0));
+            let rel = drain(build(x.clone(), y.clone())).await;
+            let zero = drain(build(placed("x", 0.0, 0.0), placed("y", 0.0, 0.0))).await;
+            let (got, want) = (named_scan_sets(&rel), shifted(named_scan_sets(&zero)));
+            assert!(
+                !got.is_empty() && close(&got, &want),
+                "{plan}: {got:?} != {want:?}"
+            );
+            let (got, want) = (named_reset_sets(&rel), shifted(named_reset_sets(&zero)));
+            assert!(close(&got, &want), "{plan} resets: {got:?} != {want:?}");
+            let reads = |m: &Placed| m.locates.load(std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(reads(&x), 1, "{plan}");
+            assert_eq!(reads(&y), usize::from(moves_y), "{plan}");
+        }
+    }
+
+    // The public wrappers read a motor's setpoint at its first Set. One that
+    // cannot be read fails the run before that Set, instead of offsetting from
+    // zero or moving with nowhere to return to; a motor moved before it is
+    // still put back.
+    #[tokio::test]
+    async fn the_wrappers_fail_before_a_set_whose_setpoint_cannot_be_read() {
+        let body = |x: Arc<Placed>, y: Arc<Placed>| {
+            plan_box(async_stream::stream! {
+                yield Msg::Set { obj: x.clone(), value: 1.0, group: None };
+                yield Msg::Set { obj: y, value: 2.0, group: None };
+                yield Msg::Set { obj: x, value: 3.0, group: None };
+            })
+        };
+        let (x, y) = (placed("x", 10.0, 99.0), lost("y"));
+        let motors = || vec![x.clone() as Arc<dyn LocatableObj>, y.clone()];
+
+        let msgs = drain(preprocessors::relative_set_wrapper(
+            body(x.clone(), y.clone()),
+            motors(),
+        ))
+        .await;
+        assert_eq!(named_set_values(&msgs), [("x".to_string(), 11.0)]);
+        assert!(
+            matches!(msgs.last(), Some(Msg::Fail(w))
+                if w == "relative_set_wrapper(y): locate failed: backend error: no readback"),
+            "{msgs:?}"
+        );
+
+        let msgs = drain(preprocessors::reset_positions_wrapper(
+            body(x.clone(), y.clone()),
+            motors(),
+        ))
+        .await;
+        assert_eq!(
+            named_set_values(&msgs),
+            [("x".to_string(), 1.0), ("x".to_string(), 10.0)],
+            "{msgs:?}"
+        );
+        assert!(
+            msgs.iter().any(|m| matches!(m, Msg::Fail(w)
+                if w == "reset_positions_wrapper(y): locate failed: backend error: no readback")),
+            "{msgs:?}"
+        );
     }
 }

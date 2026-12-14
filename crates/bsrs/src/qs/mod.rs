@@ -6,8 +6,8 @@
 //!
 //! This is a **standalone replacement for the queueserver manager+worker pair**
 //! when you want a pure-Rust orchestration stack. Operations clients (qserver
-//! CLI, web UI) connect at the same `tcp://*:60615` endpoint and speak the
-//! same protocol.
+//! CLI, web UI) connect at the same port 60615 and speak the same protocol.
+//! The default bind is loopback only; pass a wildcard address to expose it.
 //!
 //! ## What's implemented (39 / 50 methods)
 //!
@@ -17,6 +17,8 @@
 //! - Plan / device registry — Rust-native, no Python.
 //! - Document broadcast via bsrs-callbacks `ZmqDocumentSink` (separate
 //!   PUB socket).
+//! - Opt-in request stream ([`ServerBuilder::request_address`]): every
+//!   request the RBAC gate admits, credentials removed, with its outcome.
 //! - All queue ops: add / add_batch / update / get / remove /
 //!   remove_batch / move / move_batch / execute / clear /
 //!   start / stop / stop_cancel / autostart / mode_set
@@ -45,6 +47,9 @@
 //! - `Admin` (`permissions_*`, `manager_kill`, ...) — only for
 //!   `admin = true` groups.
 //!
+//! - A group's optional `allowed_methods` narrows it to the methods
+//!   listed; the rules above still apply to those.
+//!
 //! Callers identify themselves by `params.api_key`; without one, the
 //! caller resolves to `default_group`.
 //!
@@ -57,7 +62,6 @@
 //!
 //! - `permissions_set`
 //! - `script_upload`, `function_execute`
-//! - `kernel_interrupt`
 //! - `manager_stop`, `manager_kill`
 //!
 //! ## Example
@@ -74,8 +78,8 @@
 //! reg.register_plan_count("count");
 //!
 //! let server = Server::builder()
-//!     .control_address("tcp://*:60615")
-//!     .document_address("tcp://*:60625")
+//!     .control_address("tcp://127.0.0.1:60615")
+//!     .document_address("tcp://127.0.0.1:60625")
 //!     .registry(reg)
 //!     .build()?;
 //! server.run_async().await?;
@@ -95,6 +99,7 @@ mod metrics;
 pub mod permissions;
 mod queue;
 mod registry;
+mod request_pub;
 mod server;
 mod state;
 mod task_slot;
@@ -102,12 +107,13 @@ mod tasks;
 mod transport;
 
 pub use curve::{curve_supported, generate_zmq_keys};
-pub use env_hook::EnvironmentHook;
+pub use env_hook::{EnvironmentHook, PersistMetadata};
 pub use lua_eval::LuaEvaluator;
 pub use methods::QsRequest;
 pub use permissions::{MethodClass, Permissions};
 pub use queue::{PlanQueue, QueuedItem};
 pub use registry::{LuaExposedEntry, ParamKind, ParamSpec, PlanFactory, PlanMeta, Registry};
+pub use request_pub::REQUEST_TOPIC;
 pub use server::{Server, ServerBuilder, ServerShutdown};
 pub use state::{EState, EngineState, LockInfo};
 pub use tasks::{EvalResult, TaskTracker};

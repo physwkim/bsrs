@@ -46,6 +46,7 @@ use crate::core::reading::ReadingValue;
 #[cfg(feature = "ca")]
 use crate::devices::SignalRW;
 use crate::engine::{DocumentSink, RunEngine};
+use crate::host::manager_lua::{CellMeta, Interrupt, INTERRUPTED};
 #[cfg(feature = "ca")]
 use crate::host::motor_move::pv_signal;
 use mlua::{Lua, ThreadStatus, UserData, UserDataMethods, Value as LuaValue, Variadic};
@@ -627,7 +628,7 @@ pub struct LuaRunEngine {
 
 impl UserData for LuaRunEngine {
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
-        methods.add_method("run", |_, this, plan: mlua::AnyUserData| {
+        methods.add_method("run", |lua, this, plan: mlua::AnyUserData| {
             let plan_ud = plan
                 .borrow_mut::<LuaPlan>()
                 .map_err(mlua::Error::external)?;
@@ -641,26 +642,11 @@ impl UserData for LuaRunEngine {
                     coroutine_to_plan(lua, thread, args, re.clone())
                 }
             };
-            // Drive the plan to completion on bsrs's own runtime. Lua
-            // callbacks run from a sync REPL thread (see main.rs), so
-            // `block_on` here is safe.
-            let raw = crate::core::runtime::bsrs_runtime().block_on(re.run_async(plan));
-            // Drain BEFORE propagating any error. Buffered subscriber
-            // entries from worker-thread emits (monitor pumps,
-            // suspender watchers) must be flushed even when run_async
-            // itself returned Err (e.g. loop_timeout) — otherwise
-            // those callbacks are silently lost.
-            drain_lua_subscriber_buffers();
-            let result = raw.map_err(|e| mlua::Error::RuntimeError(format!("plan failed: {e}")))?;
-            Ok(format!(
-                "exit_status={} run_uid={}",
-                result.exit_status,
-                result
-                    .run_uids
-                    .last()
-                    .cloned()
-                    .unwrap_or_else(|| "—".into())
-            ))
+            let opts = crate::engine::RunOptions {
+                md: CellMeta::over(lua, HashMap::new()),
+                subs: Vec::new(),
+            };
+            run_plan(lua, &re, re.run_async_with(plan, opts))
         });
         methods.add_method("pause", |_, this, deferred: Option<bool>| {
             this.re.pause(deferred.unwrap_or(false));
@@ -690,16 +676,21 @@ impl UserData for LuaRunEngine {
         });
         methods.add_method("md_set", |_, this, (k, v): (String, LuaValue)| {
             let json = lua_value_to_json(&v).map_err(mlua::Error::external)?;
-            this.re.md_set(k, json);
-            Ok(())
+            this.re.md_set(k, json).map_err(mlua::Error::external)
         });
         methods.add_method("md_remove", |_, this, k: String| {
-            this.re.md_remove(&k);
-            Ok(())
+            this.re.md_remove(&k).map_err(mlua::Error::external)
         });
         methods.add_method("md_replace", |_, this, t: mlua::Table| {
-            this.re.md_replace(lua_table_to_json_map(&t)?);
-            Ok(())
+            this.re
+                .md_replace(lua_table_to_json_map(&t)?)
+                .map_err(mlua::Error::external)
+        });
+        // persist_md(path): RE.md lives in that file from now on, so a
+        // profile keeps scan_id across restarts as bluesky's
+        // `RE.md = PersistentDict(...)` does.
+        methods.add_method("persist_md", |_, this, path: String| {
+            this.re.persist_md(path).map_err(mlua::Error::external)
         });
         methods.add_method("is_paused", |_, this, ()| Ok(this.re.is_paused()));
         methods.add_method("current_run_uid", |_, this, ()| {
@@ -1020,7 +1011,7 @@ impl UserData for LuaRunEngine {
         // run_async_with(plan, opts) where opts = {md = {...}, subs = {f1, f2}}.
         methods.add_method(
             "run_async_with",
-            |_, this, (plan, opts): (mlua::AnyUserData, mlua::Table)| {
+            |lua, this, (plan, opts): (mlua::AnyUserData, mlua::Table)| {
                 let plan_ud = plan
                     .borrow_mut::<LuaPlan>()
                     .map_err(mlua::Error::external)?;
@@ -1075,25 +1066,62 @@ impl UserData for LuaRunEngine {
                     }
                     Err(e) => return Err(e),
                 }
-                let opts = crate::engine::RunOptions { md, subs };
-                let raw =
-                    crate::core::runtime::bsrs_runtime().block_on(re.run_async_with(plan, opts));
-                // Drain before error-propagation; see RE:run note.
-                drain_lua_subscriber_buffers();
-                let result =
-                    raw.map_err(|e| mlua::Error::RuntimeError(format!("plan failed: {e}")))?;
-                Ok(format!(
-                    "exit_status={} run_uid={}",
-                    result.exit_status,
-                    result
-                        .run_uids
-                        .last()
-                        .cloned()
-                        .unwrap_or_else(|| "—".into())
-                ))
+                let opts = crate::engine::RunOptions {
+                    md: CellMeta::over(lua, md),
+                    subs,
+                };
+                run_plan(lua, &re, re.run_async_with(plan, opts))
             },
         );
     }
+}
+
+/// Drive a plan for `RE:run` / `RE:run_async_with` to its end on bsrs's own
+/// runtime; Lua callbacks run from a sync thread, so `block_on` is safe. In
+/// an interrupted cell, as ^C in bluesky's `RE(...)`, the plan is aborted
+/// (or not started) and the call raises [`INTERRUPTED`] once it has ended.
+fn run_plan(
+    lua: &Lua,
+    re: &RunEngine,
+    run: impl std::future::Future<Output = crate::core::error::Result<crate::engine::RunResult>>,
+) -> mlua::Result<String> {
+    let interrupt = Interrupt::of(lua);
+    let interrupted = || interrupt.as_ref().is_some_and(|i| i.hit());
+    if interrupted() {
+        return Err(mlua::Error::runtime(INTERRUPTED));
+    }
+    let raw = crate::core::runtime::bsrs_runtime().block_on(async {
+        let Some(interrupt) = &interrupt else {
+            return run.await;
+        };
+        tokio::pin!(run);
+        // Polled first, so the run has begun and an abort is its own.
+        tokio::select! {
+            biased;
+            r = &mut run => return r,
+            () = interrupt.interrupted() => {}
+        }
+        re.abort(INTERRUPTED);
+        run.await
+    });
+    // Drain BEFORE propagating any error. Buffered subscriber entries from
+    // worker-thread emits (monitor pumps, suspender watchers) must be
+    // flushed even when the run returned Err (e.g. loop_timeout) —
+    // otherwise those callbacks are silently lost.
+    drain_lua_subscriber_buffers();
+    if interrupted() {
+        return Err(mlua::Error::runtime(INTERRUPTED));
+    }
+    let result = raw.map_err(|e| mlua::Error::RuntimeError(format!("plan failed: {e}")))?;
+    Ok(format!(
+        "exit_status={} run_uid={}",
+        result.exit_status,
+        result
+            .run_uids
+            .last()
+            .cloned()
+            .unwrap_or_else(|| "—".into())
+    ))
 }
 
 /// Build a fresh Lua state with bsrs globals registered.
@@ -2928,25 +2956,15 @@ fn register_bp(lua: &Lua) -> mlua::Result<()> {
         lua.create_function(
             |_, (dt, mu, start, stop, num): (mlua::Table, mlua::AnyUserData, f64, f64, usize)| {
                 let d = mu.borrow::<LuaDevice>()?;
-                let mv = d.movable.clone().ok_or_else(|| {
-                    mlua::Error::RuntimeError(format!("{} is not movable", d.name))
-                })?;
                 let rd = d.readable.clone().ok_or_else(|| {
                     mlua::Error::RuntimeError(format!("{} is not readable", d.name))
                 })?;
                 let lo = d.locatable.clone().ok_or_else(|| {
                     mlua::Error::RuntimeError(format!("{} is not locatable", d.name))
                 })?;
-                // Fetch current readback so rel_scan can compute the
-                // absolute window. Lua callbacks run from the sync REPL
-                // thread, so block_on is safe here.
-                let current = crate::core::runtime::bsrs_runtime()
-                    .block_on(lo.locate_dyn())
-                    .map(|l| l.readback)
-                    .unwrap_or(0.0);
                 Ok(wrap_prebuilt(
                     format!("rel_scan(n={num})"),
-                    crate::plans::rel_scan(dets(&dt)?, mv, rd, current, start, stop, num),
+                    crate::plans::rel_scan(dets(&dt)?, lo, rd, start, stop, num),
                 ))
             },
         )?,

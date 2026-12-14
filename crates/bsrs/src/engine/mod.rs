@@ -3,12 +3,14 @@
 #![deny(missing_docs)]
 
 pub mod bundler;
+pub mod md_file;
 pub mod run_engine;
 pub mod sink;
 pub mod suspender;
 
 pub use crate::core::msg::{MsgResult, SubscriptionId};
 pub use bundler::RunBundler;
+pub use md_file::MdFile;
 pub use run_engine::{
     CheckpointHook, CheckpointSnapshot, CustomCommandHandler, DocumentCallback, EngineRunState,
     InputHandler, MdNormalizer, MdValidator, PlanHook, Preprocessor, RunEngine, RunOptions,

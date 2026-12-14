@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use clap::{Args, Subcommand};
 use omq::blocking::Socket;
-use omq::{Message, Options, SocketType};
+use omq::{CurveKeypair, CurvePublicKey, Message, Options, SocketType};
 use serde_json::{json, Value};
 
 /// Top-level args for `bsrs qs`.
@@ -63,7 +63,9 @@ enum Cmd {
     /// completes. Requires the server to be built with a Lua
     /// evaluator (the default `bsrs qs-manager` does this).
     Repl {
-        /// API key for RBAC (`lua_eval` is admin-class).
+        /// API key for RBAC (`lua_eval` is admin-class). Overrides
+        /// `BSRS_QS_API_KEY`, which every subcommand reads and which keeps
+        /// the key out of the process list.
         #[arg(long)]
         api_key: Option<String>,
         /// Skip the auto `environment_open` at start.
@@ -276,7 +278,7 @@ mod repl {
                 api_key,
                 no_env_open,
                 poll_ms,
-            } => (api_key.clone(), *no_env_open, *poll_ms),
+            } => (super::api_key(api_key.as_deref()), *no_env_open, *poll_ms),
             _ => unreachable!(),
         };
 
@@ -494,14 +496,38 @@ mod repl {
     }
 }
 
+/// The API key to send: `--api-key` if given, else `BSRS_QS_API_KEY`
+/// (empty means unset).
+fn api_key(flag: Option<&str>) -> Option<String> {
+    flag.map(str::to_string).or_else(|| {
+        std::env::var("BSRS_QS_API_KEY")
+            .ok()
+            .filter(|k| !k.is_empty())
+    })
+}
+
 /// `--timeout-ms` as a socket timeout: a negative value is libzmq's -1,
 /// no timeout.
 fn timeout(ms: i32) -> Option<Duration> {
     u64::try_from(ms).ok().map(Duration::from_millis)
 }
 
+/// The REQ socket every subcommand uses. CURVE is on when
+/// `QSERVER_ZMQ_PUBLIC_KEY` holds the server's public key, the variable the
+/// reference `qserver` reads (qserver_cli.py:1389); empty means unset.
 fn req_socket(address: &str) -> Result<Socket, String> {
-    let sock = omq::Context::new().blocking_socket(SocketType::Req, Options::default());
+    let options = match std::env::var("QSERVER_ZMQ_PUBLIC_KEY") {
+        Ok(key) if !key.is_empty() => {
+            let server = CurvePublicKey::from_z85(&key)
+                .map_err(|e| format!("QSERVER_ZMQ_PUBLIC_KEY: {e}"))?;
+            // The server admits any client key (no authenticator), so a
+            // fresh pair per socket is enough.
+            Options::default().curve_client(CurveKeypair::generate(), server)
+        }
+        Ok(_) | Err(std::env::VarError::NotPresent) => Options::default(),
+        Err(e) => return Err(format!("QSERVER_ZMQ_PUBLIC_KEY: {e}")),
+    };
+    let sock = omq::Context::new().blocking_socket(SocketType::Req, options);
     sock.connect(address)
         .map_err(|e| format!("connect {address}: {e}"))?;
     Ok(sock)
@@ -625,6 +651,11 @@ fn dispatch(args: ClientArgs) -> Result<Value, String> {
             (method, parsed)
         }
     };
+    let mut params = params;
+    if let (Some(key), Some(obj)) = (api_key(None), params.as_object_mut()) {
+        // A key written into `raw` params is the caller's explicit choice.
+        obj.entry("api_key").or_insert(json!(key));
+    }
     let req = json!({"method": &method, "params": params});
     let bytes = serde_json::to_vec(&req).map_err(|e| format!("encode request: {e}"))?;
 

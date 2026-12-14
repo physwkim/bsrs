@@ -9,9 +9,11 @@
 
 #![cfg(feature = "cli")]
 
-use std::io::Read;
+use std::io::{Read, Write};
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -32,43 +34,66 @@ fn bsrs_bin() -> std::path::PathBuf {
     std::path::PathBuf::from(env!("CARGO_BIN_EXE_bsrs"))
 }
 
+/// A directory `/tmp/bsrs-cli-it-XXXXXX` for the files the harness makes for
+/// its daemons: sockets, checkpoint journals, default `RE.md` files. It goes,
+/// whole, with the last daemon holding it, a panicking test's included.
+fn scratch_dir() -> Arc<tempfile::TempDir> {
+    Arc::new(
+        tempfile::Builder::new()
+            .prefix("bsrs-cli-it-")
+            .tempdir_in("/tmp")
+            .expect("scratch dir"),
+    )
+}
+
 struct Manager {
     child: Child,
     control: String,
     checkpoints: String,
+    /// Its default `RE.md` file; `None` when the test named one with
+    /// `--metadata`.
+    metadata: Option<PathBuf>,
+    /// Holds every file above; dropped after the daemon is killed.
+    dir: Arc<tempfile::TempDir>,
 }
 
 impl Drop for Manager {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        // Also clean up the IPC socket + checkpoint files we used.
-        if let Some(p) = self.control.strip_prefix("ipc://") {
-            let _ = std::fs::remove_file(p);
-        }
-        let _ = std::fs::remove_file(&self.checkpoints);
     }
 }
 
-#[allow(clippy::zombie_processes)]
 fn spawn_manager() -> Manager {
-    // The returned `Manager`'s Drop kills + waits the child, so this
-    // does not actually leak. The lint can't see across struct boundaries.
+    spawn_manager_with(&[], &[])
+}
+
+fn spawn_manager_with(extra_args: &[&str], envs: &[(&str, &str)]) -> Manager {
+    spawn_manager_md(None, extra_args, envs)
+}
+
+/// A manager keeping `RE.md` in `metadata`, which outlives it, or by default
+/// beside its own checkpoint journal, which goes with it.
+fn spawn_manager_md(metadata: Option<&str>, extra_args: &[&str], envs: &[(&str, &str)]) -> Manager {
+    spawn_manager_in(&scratch_dir(), metadata, extra_args, envs)
+}
+
+/// A manager whose sockets and journal go in `dir`, beside those of any
+/// other manager there.
+fn spawn_manager_in(
+    dir: &Arc<tempfile::TempDir>,
+    metadata: Option<&str>,
+    extra_args: &[&str],
+    envs: &[(&str, &str)],
+) -> Manager {
     let id = rand_id();
-    let control = format!(
-        "ipc:///tmp/bsrs-cli-it-{}-{}-c.sock",
-        std::process::id(),
-        id
-    );
-    let documents = format!(
-        "ipc:///tmp/bsrs-cli-it-{}-{}-d.sock",
-        std::process::id(),
-        id
-    );
+    let file = |name: &str| dir.path().join(format!("{id}-{name}"));
+    let control = format!("ipc://{}", file("c.sock").display());
+    let documents = format!("ipc://{}", file("d.sock").display());
     // Isolate the checkpoint journal: without --checkpoints the daemon
     // reads/writes the user-global ~/.bsrs/checkpoints.jsonl, so tests
     // would both pollute real operator state and inherit its size.
-    let checkpoints = format!("/tmp/bsrs-cli-it-{}-{}-ckpt.jsonl", std::process::id(), id);
+    let checkpoints = file("ckpt.jsonl").display().to_string();
     let child = Command::new(bsrs_bin())
         .args([
             "qs-manager",
@@ -83,29 +108,84 @@ fn spawn_manager() -> Manager {
             "--soft-motors",
             "1",
         ])
+        .args(metadata.map(|md| ["--metadata", md]).into_iter().flatten())
+        .args(extra_args)
+        .envs(envs.iter().copied())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn bsrs qs-manager");
+    let manager = Manager {
+        metadata: metadata
+            .is_none()
+            .then(|| bsrs::engine::md_file::default_path(checkpoints.as_ref(), &control)),
+        child,
+        control,
+        checkpoints,
+        dir: dir.clone(),
+    };
     // Wait until the control socket file appears (server is listening).
-    let path = control.trim_start_matches("ipc://");
+    let socket = file("c.sock");
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline {
-        if std::path::Path::new(path).exists() {
+        if socket.exists() {
             sleep(Duration::from_millis(50));
-            return Manager {
-                child,
-                control,
-                checkpoints,
-            };
+            return manager;
         }
         sleep(Duration::from_millis(20));
     }
-    panic!("manager did not bind {control} within 3s");
+    panic!("manager did not bind {} within 3s", manager.control);
 }
 
-#[allow(clippy::zombie_processes)]
+// Every file the harness made for a daemon, both sockets included, goes
+// with it, when a test ends and when it panics.
+#[test]
+fn a_dropped_manager_leaves_no_files() {
+    let made = |m: &Manager| {
+        let dir = m.dir.path().to_path_buf();
+        for end in [&m.control, &m.checkpoints] {
+            assert!(end
+                .trim_start_matches("ipc://")
+                .starts_with(dir.to_str().unwrap()));
+        }
+        let names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        for end in ["-c.sock", "-d.sock"] {
+            assert!(names.iter().any(|n| n.ends_with(end)), "{names:?}");
+        }
+        dir
+    };
+    let m = spawn_manager();
+    let dir = made(&m);
+    drop(m);
+    assert!(!dir.exists(), "{} outlived its manager", dir.display());
+
+    let seen = std::sync::Mutex::new(None);
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let m = spawn_manager();
+        *seen.lock().unwrap() = Some(made(&m));
+        panic!("a test failing with its manager up");
+    }));
+    assert!(panicked.is_err());
+    let dir = seen.into_inner().unwrap().expect("the manager started");
+    assert!(!dir.exists(), "{} outlived a panic", dir.display());
+}
+
 fn run_client(addr: &str, args: &[&str]) -> (String, String, i32) {
+    run_client_env(addr, args, &[], "")
+}
+
+/// Run `bsrs qs` with `envs` added (and no inherited `BSRS_QS_API_KEY`)
+/// and `input` on stdin.
+#[allow(clippy::zombie_processes)]
+fn run_client_env(
+    addr: &str,
+    args: &[&str],
+    envs: &[(&str, &str)],
+    input: &str,
+) -> (String, String, i32) {
     // We DO call `child.wait()` at the end of this function. The
     // zombie_processes lint trips because of the spawn-then-take-pipes
     // dance, not because we leak the handle.
@@ -114,10 +194,16 @@ fn run_client(addr: &str, args: &[&str]) -> (String, String, i32) {
         .arg("--address")
         .arg(addr)
         .args(args)
+        .env_remove("BSRS_QS_API_KEY")
+        .envs(envs.iter().copied())
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn bsrs qs");
+    if let Some(mut i) = child.stdin.take() {
+        i.write_all(input.as_bytes()).expect("write client stdin");
+    }
     let mut stdout = String::new();
     let mut stderr = String::new();
     if let Some(mut o) = child.stdout.take() {
@@ -140,6 +226,92 @@ fn ping_returns_status_dict() {
         out.contains("manager_state"),
         "ping should return status dict: {out}"
     );
+}
+
+// The client speaks CURVE exactly when it holds the server's public key:
+// with it the round trip succeeds, without it the CURVE server never
+// answers.
+#[test]
+fn client_uses_curve_when_given_the_server_public_key() {
+    let (server_pub, server_priv) = bsrs::qs::generate_zmq_keys().unwrap();
+    let m = spawn_manager_with(&[], &[("QSERVER_ZMQ_PRIVATE_KEY", &server_priv)]);
+    let (out, err, code) = run_client_env(
+        &m.control,
+        &["--timeout-ms", "3000", "ping"],
+        &[("QSERVER_ZMQ_PUBLIC_KEY", &server_pub)],
+        "",
+    );
+    assert_eq!(code, 0, "stderr: {err}");
+    assert!(out.contains("manager_state"), "CURVE ping: {out}");
+
+    let (out, _, code) = run_client_env(
+        &m.control,
+        &["--timeout-ms", "500", "ping"],
+        &[("QSERVER_ZMQ_PUBLIC_KEY", "")],
+        "",
+    );
+    assert_ne!(code, 0, "plaintext client reached a CURVE server: {out}");
+}
+
+// The default group is read-only and `lua_eval` admin-class, so an
+// evaluation that returns proves the key reached the server.
+const STAFF_KEY_PERMISSIONS: &str = r#"
+    default_group = "viewer"
+    [user_groups.viewer]
+    read_only = true
+    [user_groups.staff]
+    admin = true
+    allowed_plans = [".*"]
+    allowed_devices = [".*"]
+    [api_keys]
+    "staff-key" = "staff"
+"#;
+
+// The client takes the key from BSRS_QS_API_KEY or `--api-key`, the flag
+// winning; with neither the caller is the read-only default group.
+#[test]
+fn client_sends_the_api_key_from_env_or_flag() {
+    let dir = tempfile::tempdir().unwrap();
+    let perms = dir.path().join("permissions.toml");
+    std::fs::write(&perms, STAFF_KEY_PERMISSIONS).unwrap();
+    let m = spawn_manager_with(&["--permissions", perms.to_str().unwrap()], &[]);
+    // The repl keeps a history file under $HOME.
+    let home = dir.path().to_str().unwrap();
+    // The repl opens the environment first, with the same key.
+    let repl = ["repl"];
+    let line = "return 40 + 2\n";
+
+    let (out, err, _) = run_client_env(
+        &m.control,
+        &repl,
+        &[("HOME", home), ("BSRS_QS_API_KEY", "staff-key")],
+        line,
+    );
+    assert!(out.contains("=> 42"), "env key: {out} / {err}");
+
+    let (out, err, _) = run_client_env(&m.control, &repl, &[("HOME", home)], line);
+    assert!(!out.contains("=> 42"), "no key must be refused: {out}");
+    assert!(err.contains("RBAC"), "{err}");
+
+    let (out, err, _) = run_client_env(
+        &m.control,
+        &["repl", "--api-key", "staff-key"],
+        &[("HOME", home), ("BSRS_QS_API_KEY", "not-a-key")],
+        line,
+    );
+    assert!(out.contains("=> 42"), "flag over env: {out} / {err}");
+
+    // Every other subcommand reads the variable too.
+    let (_, err, code) = run_client_env(
+        &m.control,
+        &["queue", "clear"],
+        &[("BSRS_QS_API_KEY", "staff-key")],
+        "",
+    );
+    assert_eq!(code, 0, "{err}");
+    let (_, err, code) = run_client_env(&m.control, &["queue", "clear"], &[], "");
+    assert_ne!(code, 0, "read-only default group cleared the queue");
+    assert!(err.contains("RBAC"), "{err}");
 }
 
 #[test]
@@ -183,6 +355,115 @@ fn full_count_e2e_through_cli() {
         sleep(Duration::from_millis(100));
     }
     assert!(done, "queue did not finish via CLI");
+}
+
+/// Opens the environment of a manager just started.
+fn open_environment(m: &Manager) {
+    let (_, _, c) = run_client(&m.control, &["environment", "open"]);
+    assert_eq!(c, 0);
+}
+
+/// Runs one `count` from the queue and reads back RE.md's scan_id.
+fn count_once(control: &str) -> serde_json::Value {
+    let (_, _, c) = run_client(control, &["queue", "add", "count", "det1", "1"]);
+    assert_eq!(c, 0);
+    let (status, _, _) = run_client(control, &["status"]);
+    let status: serde_json::Value = serde_json::from_str(&status).unwrap();
+    let before = status["plans_run"].as_u64().unwrap();
+    let (_, _, c) = run_client(control, &["queue", "start"]);
+    assert_eq!(c, 0);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let (out, _, _) = run_client(control, &["status"]);
+        let status: serde_json::Value = serde_json::from_str(&out).unwrap();
+        if status["plans_run"].as_u64() == Some(before + 1) && status["manager_state"] == "idle" {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the run did not finish: {out}");
+        sleep(Duration::from_millis(100));
+    }
+    let (out, _, c) = run_client(control, &["re", "metadata"]);
+    assert_eq!(c, 0);
+    let reply: serde_json::Value = serde_json::from_str(&out).unwrap();
+    reply["re_metadata"]["scan_id"].clone()
+}
+
+/// The practice daemon serves `scan` and `rel_scan` from the queue, the motor
+/// typed `Movable`, and each item over the soft motor makes one run.
+#[test]
+fn a_practice_manager_runs_scan_and_rel_scan_items() {
+    let m = spawn_manager();
+    let rpc = |method: &str, params: serde_json::Value| -> serde_json::Value {
+        let (out, err, _) = run_client(&m.control, &["raw", method, &params.to_string()]);
+        serde_json::from_str(&out).unwrap_or_else(|_| panic!("{method}: {out}{err}"))
+    };
+    open_environment(&m);
+    let plans = rpc("plans_allowed", serde_json::json!({}));
+    for plan in ["scan", "rel_scan"] {
+        assert_eq!(
+            plans["plans_allowed"][plan]["parameters"][1]["annotation"]["type"], "Movable",
+            "{plans}"
+        );
+    }
+    let kwargs = serde_json::json!(
+        {"detectors": ["det1"], "motor": "m1", "start": -1, "stop": 1, "num": 3}
+    );
+    for (n, plan) in ["scan", "rel_scan"].into_iter().enumerate() {
+        let item =
+            serde_json::json!({"item": {"item_type": "plan", "name": plan, "kwargs": kwargs}});
+        let r = rpc("queue_item_execute", item);
+        assert_eq!(r["success"], true, "{plan}: {r}");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let item = loop {
+            let history = rpc("history_get", serde_json::json!({}));
+            if let Some(item) = history["items"].get(n) {
+                break item.clone();
+            }
+            assert!(Instant::now() < deadline, "{plan}: {history}");
+            sleep(Duration::from_millis(100));
+        };
+        assert_eq!(item["name"], plan, "{item}");
+        assert_eq!(item["result"]["exit_status"], "success", "{item}");
+        assert_eq!(
+            item["result"]["run_uids"].as_array().map(Vec::len),
+            Some(1),
+            "{item}"
+        );
+    }
+}
+
+/// A restarted daemon numbers its next run after its last one: RE.md, the
+/// scan_id in it included, comes back from `--metadata`.
+#[test]
+fn a_restarted_manager_numbers_its_run_after_the_last() {
+    let dir = tempfile::tempdir().unwrap();
+    let md = dir.path().join("metadata.json");
+    for expected in [1, 2] {
+        let m = spawn_manager_md(Some(md.to_str().unwrap()), &[], &[]);
+        open_environment(&m);
+        assert_eq!(count_once(&m.control), expected);
+        drop(m); // the daemon is killed; the next pass starts a new one
+    }
+}
+
+/// Two daemons on one host, journals in one directory and neither told
+/// where RE.md lives, keep apart files: one's runs leave the other's
+/// scan_id alone.
+#[test]
+fn two_managers_on_one_host_keep_their_own_scan_id() {
+    let dir = scratch_dir();
+    let engine = spawn_manager_in(&dir, None, &[], &[]);
+    let practice = spawn_manager_in(&dir, None, &[], &[]);
+    open_environment(&engine);
+    assert_eq!(count_once(&engine.control), 1);
+    assert_eq!(count_once(&engine.control), 2);
+    // Opened after the engine's runs, so a shared file would hand it 2.
+    open_environment(&practice);
+    assert_eq!(count_once(&practice.control), 1);
+    for m in [&engine, &practice] {
+        let file = m.metadata.as_ref().unwrap();
+        assert!(file.exists(), "{} was not written", file.display());
+    }
 }
 
 #[test]
@@ -424,51 +705,11 @@ fn checkpoint_hook_records_on_run() {
     // - Run a `count` plan via the queue (which emits Checkpoints
     //   between iterations).
     // - Read the JSONL file; assert ≥1 record with our run's uid.
-    let id = rand_id();
-    let ckpt_path = format!(
-        "/tmp/bsrs-cli-it-{}-{}-checkpoints.jsonl",
-        std::process::id(),
-        id
-    );
-    let _ = std::fs::remove_file(&ckpt_path);
-
-    let control = format!(
-        "ipc:///tmp/bsrs-cli-it-{}-{}-c.sock",
-        std::process::id(),
-        id
-    );
-    let documents = format!(
-        "ipc:///tmp/bsrs-cli-it-{}-{}-d.sock",
-        std::process::id(),
-        id
-    );
-    let mut child = Command::new(bsrs_bin())
-        .args([
-            "qs-manager",
-            "--control",
-            &control,
-            "--documents",
-            &documents,
-            "--soft-detectors",
-            "1",
-            "--soft-motors",
-            "1",
-            "--checkpoints",
-            &ckpt_path,
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn bsrs qs-manager");
-    // Wait for bind.
-    let path = control.trim_start_matches("ipc://");
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < deadline {
-        if std::path::Path::new(path).exists() {
-            break;
-        }
-        sleep(Duration::from_millis(20));
-    }
+    let md_dir = tempfile::tempdir().unwrap();
+    let md_path = md_dir.path().join("metadata.json").display().to_string();
+    let mut m = spawn_manager_md(Some(&md_path), &[], &[]);
+    let control = m.control.clone();
+    let ckpt_path = m.checkpoints.clone();
 
     // env_open then drive a Lua plan that yields explicit
     // Checkpoint Msgs (the canned `count` plan does not).
@@ -509,10 +750,9 @@ return tostring(RE:run(plan(ckpt_test)))
         }
     }
 
-    // Cleanup the daemon, allow the OS to flush.
-    let _ = child.kill();
-    let _ = child.wait();
-    let _ = std::fs::remove_file(path);
+    // Stop the daemon so its journal is complete; its files go with `m`.
+    let _ = m.child.kill();
+    let _ = m.child.wait();
 
     // Verify the JSONL file has at least one record.
     let text = std::fs::read_to_string(&ckpt_path)
@@ -527,6 +767,4 @@ return tostring(RE:run(plan(ckpt_test)))
         serde_json::from_str(lines.last().unwrap()).expect("last record JSON");
     assert!(last.get("timestamp_ns").is_some());
     assert!(last.get("bsrs_version").is_some());
-
-    let _ = std::fs::remove_file(&ckpt_path);
 }

@@ -90,6 +90,9 @@ impl NamedObj for SoftDetector {
             "connected": true,
         })
     }
+    fn simulated(&self) -> bool {
+        true
+    }
 }
 
 #[async_trait]

@@ -14,8 +14,9 @@ use crate::qs::dispatch::dispatch;
 use crate::qs::env_hook::EnvironmentHook;
 use crate::qs::lua_eval::LuaEvaluator;
 use crate::qs::permissions::Permissions;
-use crate::qs::queue::PlanQueue;
+use crate::qs::queue::{ItemResult, PlanQueue};
 use crate::qs::registry::Registry;
+use crate::qs::request_pub::RequestPublisher;
 use crate::qs::state::{EState, EngineState};
 use crate::qs::task_slot::{QueueTaskSlot, SlotClaim};
 use crate::qs::tasks::TaskTracker;
@@ -60,13 +61,17 @@ pub struct ServerBuilder {
     /// is disabled (plaintext). Mirrors the reference's config mechanism
     /// (comms.py / manager.py).
     curve_private_key: Option<String>,
+    /// Optional request PUB address; unset binds nothing.
+    request_address: Option<String>,
 }
 
 impl Default for ServerBuilder {
     fn default() -> Self {
         Self {
-            control_address: "tcp://*:60615".into(),
-            document_address: Some("tcp://*:60625".into()),
+            // Loopback, unlike the reference's `tcp://*` (comms.py:21): the
+            // control socket executes plans, so network exposure is opt-in.
+            control_address: "tcp://127.0.0.1:60615".into(),
+            document_address: Some("tcp://127.0.0.1:60625".into()),
             registry: None,
             metrics_address: None,
             permissions_path: None,
@@ -75,6 +80,7 @@ impl Default for ServerBuilder {
             checkpoint_hook: None,
             environment_hook: None,
             curve_private_key: None,
+            request_address: None,
         }
     }
 }
@@ -165,6 +171,16 @@ impl ServerBuilder {
         self.curve_private_key = Some(key.into());
         self
     }
+    /// Publish every request the RBAC gate admits on a PUB socket bound to
+    /// `addr` (topic [`REQUEST_TOPIC`](crate::qs::REQUEST_TOPIC), JSON body
+    /// with run id, sequence number, method, params minus credentials,
+    /// api_key fingerprint, group and outcome). The socket uses the CURVE
+    /// key of the control socket, if any. Without this no such socket is
+    /// bound.
+    pub fn request_address(mut self, addr: impl Into<String>) -> Self {
+        self.request_address = Some(addr.into());
+        self
+    }
     /// Commit. Binds the REP / PUB sockets but does not yet start serving.
     pub fn build(self) -> Result<Server> {
         let registry = self
@@ -185,6 +201,12 @@ impl ServerBuilder {
                 Ok(Arc::new(ZmqDocumentSink::bind(a)?) as Arc<dyn DocumentSink>)
             })
             .transpose()?;
+        let request_pub = self
+            .request_address
+            .as_deref()
+            .map(|a| RequestPublisher::bind(a, curve_key.as_deref()))
+            .transpose()?
+            .map(Arc::new);
         // Count documents on the broadcast path
         // (`bsrs_qs_documents_total{name=...}`): wrap the sink once here,
         // the single place it is constructed.
@@ -235,6 +257,7 @@ impl ServerBuilder {
             task_tracker: Arc::new(TaskTracker::new()),
             checkpoint_hook: self.checkpoint_hook,
             environment_hook: self.environment_hook,
+            request_pub,
         })
     }
 }
@@ -257,6 +280,7 @@ pub struct Server {
     task_tracker: Arc<TaskTracker>,
     checkpoint_hook: Option<CheckpointHook>,
     environment_hook: Option<Arc<dyn EnvironmentHook>>,
+    request_pub: Option<Arc<RequestPublisher>>,
 }
 
 impl Server {
@@ -285,6 +309,7 @@ impl Server {
         let task_tracker = self.task_tracker.clone();
         let checkpoint_hook = self.checkpoint_hook.clone();
         let environment_hook = self.environment_hook.clone();
+        let request_pub = self.request_pub.clone();
         let rt = tokio::runtime::Handle::current();
 
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
@@ -305,6 +330,7 @@ impl Server {
                     task_tracker,
                     checkpoint_hook,
                     environment_hook,
+                    request_pub,
                 );
                 let _ = done_tx.send(result);
             })
@@ -336,6 +362,12 @@ impl Server {
     /// address.
     pub fn control_endpoint(&self) -> &str {
         self.socket.endpoint()
+    }
+
+    /// The resolved request PUB endpoint, if
+    /// [`ServerBuilder::request_address`] was set.
+    pub fn request_endpoint(&self) -> Option<&str> {
+        self.request_pub.as_deref().map(RequestPublisher::endpoint)
     }
 
     /// Get a `ServerShutdown` handle. Calling it signals the REP loop to
@@ -387,6 +419,7 @@ fn rep_loop(
     task_tracker: Arc<TaskTracker>,
     checkpoint_hook: Option<CheckpointHook>,
     environment_hook: Option<Arc<dyn EnvironmentHook>>,
+    request_pub: Option<Arc<RequestPublisher>>,
 ) -> Result<()> {
     let stop_requested = Arc::new(AtomicBool::new(false));
     while !socket.is_shutdown() {
@@ -425,6 +458,7 @@ fn rep_loop(
             checkpoint_hook.clone(),
             environment_hook.clone(),
             stop_requested.clone(),
+            request_pub.as_deref(),
         );
         if let Err(e) = socket.send(&resp, encoding) {
             tracing::warn!(target: "bsrs-qs", "rep_loop: send error: {e}");
@@ -449,7 +483,6 @@ fn rep_loop(
 fn idle_out(state: &Arc<StdMutex<EngineState>>, disable_autostart: bool) {
     let mut s = state.lock().unwrap();
     s.state = Some(EState::Idle);
-    s.pause_pending = false;
     s.current_item = None;
     if disable_autostart {
         s.queue_autostart_enabled = false;
@@ -495,7 +528,7 @@ pub(crate) async fn execute_queue_loop(
         // Handle instruction items (ref: manager.py:1154-1165).
         if item.item_type == "instruction" {
             if item.name == "queue_stop" {
-                let archived = item.with_result(serde_json::json!({"exit_status": "completed"}));
+                let archived = item.with_result(ItemResult::no_run("completed", None));
                 queue.lock().unwrap().push_history(archived);
                 state.lock().unwrap().queue_stop_pending = true;
                 continue; // next iteration checks queue_stop_pending and exits
@@ -503,10 +536,7 @@ pub(crate) async fn execute_queue_loop(
                 // Uniform rule: any item that cannot start stops the queue.
                 tracing::error!("queue: unknown instruction: {}", item.name);
                 let reason = format!("unknown instruction: {}", item.name);
-                let archived = item.with_result(serde_json::json!({
-                    "exit_status": "fail",
-                    "reason": reason,
-                }));
+                let archived = item.with_result(ItemResult::no_run("fail", Some(reason)));
                 queue.lock().unwrap().push_history(archived);
                 idle_out(&state, true);
                 return;
@@ -521,10 +551,9 @@ pub(crate) async fn execute_queue_loop(
                 // disable), instead of silently skipping to the next item.
                 tracing::error!("queue: unknown plan {}", item.name);
                 state.lock().unwrap().plans_failed += 1;
-                let archived = item.clone().with_result(serde_json::json!({
-                    "exit_status": "fail",
-                    "reason": "unknown plan",
-                }));
+                let archived = item
+                    .clone()
+                    .with_result(ItemResult::no_run("fail", Some("unknown plan".into())));
                 queue.lock().unwrap().push_history(archived);
                 idle_out(&state, true);
                 return;
@@ -536,10 +565,10 @@ pub(crate) async fn execute_queue_loop(
                 // Same rule as the unknown-plan arm above.
                 tracing::error!("queue: plan {} build failed: {e}", item.name);
                 state.lock().unwrap().plans_failed += 1;
-                let archived = item.clone().with_result(serde_json::json!({
-                    "exit_status": "fail",
-                    "reason": format!("plan build failed: {e}"),
-                }));
+                let archived = item.clone().with_result(ItemResult::no_run(
+                    "fail",
+                    Some(format!("plan build failed: {e}")),
+                ));
                 queue.lock().unwrap().push_history(archived);
                 idle_out(&state, true);
                 return;
@@ -586,8 +615,9 @@ async fn run_plan_item(
     }
     // Forward the queue item's submitter metadata into the run as per-call
     // md (bluesky's `_metadata_per_call`, the highest-precedence merge
-    // layer), so keys the submitter attached land in RunStart. A non-object
-    // `meta` (or JSON null) contributes nothing. The plan supplies its own
+    // layer), so keys the submitter attached land in RunStart. A null
+    // `meta` contributes nothing; `QueuedItem::plan` refused any other
+    // non-object at submission. The plan supplies its own
     // plan_name/plan_args at OpenRun, so md carries only the submitter keys.
     let md: std::collections::HashMap<String, serde_json::Value> = item
         .meta
@@ -609,16 +639,22 @@ async fn run_plan_item(
     };
     #[cfg(feature = "metrics")]
     crate::qs::metrics::run_finished(&exit_status);
-    let run_uid = run_result
+    // An `Err` (a plan already running, or a run that failed to close)
+    // brings no uids back.
+    let run_uids = run_result
         .as_ref()
-        .ok()
-        .and_then(|r| r.run_uids.last().cloned());
+        .map(|r| r.run_uids.clone())
+        .unwrap_or_default();
+    let run_uid = run_uids.last().cloned();
     // Bookkeeping after the run.
     {
         let mut s = state.lock().unwrap();
         s.plans_run += 1;
         s.current_run_uid = run_uid.clone();
         s.current_item = None;
+        // A pause requested of this run ends with it: the engine resets its
+        // own pause flags when the next run starts.
+        s.pause_pending = false;
         if let Some(uid) = &run_uid {
             // Mark any prior entry for this uid as closed (shouldn't happen, but safe).
             for entry in s.re_runs.iter_mut() {
@@ -637,11 +673,11 @@ async fn run_plan_item(
         }
     }
     // Archive the item with its result.
-    let archived = item.clone().with_result(serde_json::json!({
-        "exit_status": exit_status,
-        "run_uid": run_uid,
-        "reason": reason,
-    }));
+    let archived = item.clone().with_result(ItemResult {
+        exit_status: exit_status.clone(),
+        run_uids,
+        reason: Some(reason),
+    });
     queue.lock().unwrap().push_history(archived);
     exit_status
 }
@@ -705,7 +741,7 @@ mod tests {
         let registry = Arc::new(reg);
 
         let queue = Arc::new(StdMutex::new(PlanQueue::new()));
-        let mut item = QueuedItem::plan("noop", json!({ "args": [] }));
+        let mut item = QueuedItem::plan("noop", json!({ "args": [] })).unwrap();
         // Keys chosen to avoid RunStart's typed fields (sample/group/owner/…),
         // so they surface in `extra`.
         item.meta = json!({ "purpose": "alignment", "operator": "sang" });

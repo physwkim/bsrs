@@ -45,10 +45,11 @@ use bsrs::backends::soft::{SoftDetector, SoftMotor};
 use bsrs::callbacks::ZmqDocumentSink;
 use bsrs::core::msg::ReadableObj;
 use bsrs::core::runtime::bsrs_runtime;
+use bsrs::engine::md_file::default_path as default_md_path;
 use bsrs::engine::{DocumentSink, RunEngine};
 use bsrs::host::checkpoint_store::{default_path as default_ckpt_path, JsonlCheckpointStore};
 use bsrs::host::manager_lua::{build_shared_lua, ManagerLuaState};
-use bsrs::qs::{EState, Registry, Server};
+use bsrs::qs::{EState, PersistMetadata, Registry, Server};
 use clap::Args;
 use tokio::sync::Mutex as TMutex;
 
@@ -56,14 +57,20 @@ use tokio::sync::Mutex as TMutex;
 #[derive(Args, Debug)]
 pub struct ConsoleArgs {
     /// Control REP socket address (bluesky-queueserver control port).
-    #[arg(long, default_value = "tcp://*:60615")]
+    #[arg(long, default_value = "tcp://127.0.0.1:60615")]
     control: String,
 
     /// Document PUB socket address. A bluesky `RemoteDispatcher` connects here
     /// to receive documents from plans run at the local prompt *or* from the
     /// queue. Owned by the pre-opened engine (the server does not bind it).
-    #[arg(long, default_value = "tcp://*:60625")]
+    #[arg(long, default_value = "tcp://127.0.0.1:60625")]
     documents: String,
+
+    /// Optional request PUB address. Every request the permission check
+    /// admits is published there (topic `QS_Request`; method, params
+    /// without credentials, api_key fingerprint, group, outcome).
+    #[arg(long)]
+    requests: Option<String>,
 
     /// Register `n` `SoftDetector`s named `det1`, `det2`, … (0 to skip).
     #[arg(long, default_value_t = 1)]
@@ -80,6 +87,12 @@ pub struct ConsoleArgs {
     /// Optional checkpoint JSONL path (default `~/.bsrs/checkpoints.jsonl`).
     #[arg(long)]
     checkpoints: Option<PathBuf>,
+
+    /// File `RE.md` is kept in, so `scan_id` carries on across restarts.
+    /// Default: a file beside the checkpoint journal, named after
+    /// `--control`, so no two daemons share one by default.
+    #[arg(long)]
+    metadata: Option<PathBuf>,
 
     /// Optional Lua file executed before the prompt opens (a `~/.bsrsrc.lua`).
     #[arg(long)]
@@ -120,6 +133,9 @@ pub fn run(args: ConsoleArgs) -> i32 {
         registry.register_positioner(&name, motor);
     }
     registry.register_plan_count("count");
+    registry.register_plan_mv("mv");
+    registry.register_plan_scan("scan");
+    registry.register_plan_rel_scan("rel_scan");
 
     // 2. Document PUB sink → the pre-opened engine owns it (so every plan, local
     //    or queued, publishes to the same subscribers).
@@ -141,6 +157,16 @@ pub fn run(args: ConsoleArgs) -> i32 {
     let ckpt_path = args.checkpoints.clone().unwrap_or_else(default_ckpt_path);
     let ckpt_store = Arc::new(JsonlCheckpointStore::new(ckpt_path.clone()));
     re.set_checkpoint_hook(ckpt_store.into_hook());
+    // RE.md on disk: the hook covers an environment a client reopens, and
+    // the pre-opened engine, which the server never hooks, is given it here.
+    let md_path = args
+        .metadata
+        .clone()
+        .unwrap_or_else(|| default_md_path(&ckpt_path, &args.control));
+    if let Err(e) = re.persist_md(md_path.clone()) {
+        eprintln!("bsrs console: {e}");
+        return 2;
+    }
 
     // 3. Pre-seed the shared engine slot. The server and the daemon-side Lua
     //    bridge both read this slot, so remote lua_eval resolves the same engine.
@@ -157,9 +183,13 @@ pub fn run(args: ConsoleArgs) -> i32 {
         .without_document_socket()
         .registry(registry.clone())
         .engine_slot(engine_slot.clone())
-        .lua_evaluator(evaluator);
+        .lua_evaluator(evaluator)
+        .environment_hook(Arc::new(PersistMetadata(md_path)));
     if let Some(path) = &args.permissions {
         sb = sb.permissions_path(path.clone());
+    }
+    if let Some(addr) = &args.requests {
+        sb = sb.request_address(addr);
     }
     let server = match sb.build() {
         Ok(s) => s,
@@ -174,6 +204,7 @@ pub fn run(args: ConsoleArgs) -> i32 {
     server.state_arc().lock().unwrap().state = Some(EState::Idle);
 
     let control_endpoint = server.control_endpoint().to_string();
+    let request_endpoint = server.request_endpoint().map(str::to_string);
     let shutdown = server.shutdown_handle();
     // Run the server concurrently on the bsrs runtime; the REPL owns the main
     // thread. `RunEngine`'s single-plan guard keeps the two faces from
@@ -188,6 +219,9 @@ pub fn run(args: ConsoleArgs) -> i32 {
         "bsrs console: qs server listening\n  control:   {control_endpoint}\n  documents: {}",
         args.documents
     );
+    if let Some(addr) = request_endpoint {
+        eprintln!("  requests:  {addr}");
+    }
 
     // 5. Local Lua state on the SAME engine + registry devices. Built on the
     //    main thread (mlua is !Send); independent from the remote lua_eval state.

@@ -9,8 +9,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use bsrs::backends::soft::SoftDetector;
-use bsrs::core::msg::ReadableObj;
+use bsrs::backends::soft::{SoftDetector, SoftMotor};
+use bsrs::core::msg::{LocatableObj, ReadableObj};
 use bsrs::qs::{Registry, Server, ServerShutdown};
 use omq::blocking::Socket;
 use omq::{CurveKeypair, CurvePublicKey, CurveSecretKey, Message, Options, SocketType};
@@ -489,12 +489,7 @@ async fn not_implemented_methods_return_defined_error() {
     let shutdown = spawn_server(reg);
     tokio::time::sleep(Duration::from_millis(300)).await;
     let req = req_socket(shutdown.control_endpoint());
-    for m in [
-        "permissions_set",
-        "script_upload",
-        "kernel_interrupt",
-        "manager_kill",
-    ] {
+    for m in ["permissions_set", "script_upload", "manager_kill"] {
         let r = rpc(&req, m, json!({}));
         assert!(
             !r["success"].as_bool().unwrap_or(true),
@@ -545,7 +540,6 @@ async fn status_includes_bluesky_fields() {
         "items_in_history",
         "plans_run",
         "plans_failed",
-        "re_state",
         "worker_environment_exists",
         "queue_stop_pending",
         "queue_autostart_enabled",
@@ -555,20 +549,42 @@ async fn status_includes_bluesky_fields() {
     ] {
         assert!(!r[k].is_null(), "status missing field: {k} (got {r})");
     }
+    // bluesky-queueserver's RE state is `None` with no worker environment.
+    assert_eq!(r.get("re_state"), Some(&Value::Null), "{r}");
+    shutdown.shutdown();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+}
+
+/// Status says whether every registered device is simulated.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn status_says_whether_the_devices_are_simulated() {
+    let mut reg = Registry::new();
+    reg.register_readable("det1", SoftDetector::new("det1") as Arc<dyn ReadableObj>);
+    reg.register_positioner("m1", Arc::new(SoftMotor::new("m1", Some(0.0))));
+    let shutdown = spawn_server(reg);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let req = req_socket(shutdown.control_endpoint());
+    let r = rpc(&req, "status", json!({}));
+    assert_eq!(r["devices_simulated"], true, "{r}");
     shutdown.shutdown();
     tokio::time::sleep(Duration::from_millis(300)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn task_status_returns_completed_for_any_uid() {
+async fn an_unknown_task_is_not_found() {
     let reg = Registry::new();
     let shutdown = spawn_server(reg);
     tokio::time::sleep(Duration::from_millis(300)).await;
     let req = req_socket(shutdown.control_endpoint());
+    // bluesky-queueserver's answer: never a completed, successful task.
     let r = rpc(&req, "task_status", json!({"task_uid": "anything"}));
-    assert_eq!(r["status"], "completed");
+    assert_eq!(r["status"], "not_found", "{r}");
     let r = rpc(&req, "task_result", json!({"task_uid": "anything"}));
-    assert_eq!(r["status"], "completed");
+    assert_eq!(
+        (&r["status"], &r["result"]),
+        (&json!("not_found"), &json!({})),
+        "{r}"
+    );
     let r = rpc(&req, "manager_test", json!({}));
     assert_eq!(r["success"], true);
     let r = rpc(&req, "permissions_get", json!({}));
@@ -1593,7 +1609,11 @@ struct MockEval;
 
 #[async_trait::async_trait]
 impl bsrs::qs::LuaEvaluator for MockEval {
-    async fn eval(&self, source: &str) -> bsrs::qs::EvalResult {
+    async fn eval_cell(
+        &self,
+        source: &str,
+        _meta: std::collections::HashMap<String, Value>,
+    ) -> bsrs::qs::EvalResult {
         let ms: u64 = source
             .split_whitespace()
             .next()
@@ -1614,6 +1634,14 @@ impl bsrs::qs::LuaEvaluator for MockEval {
             return_value: Some("nil".into()),
             error: None,
         }
+    }
+
+    fn running(&self) -> bool {
+        false
+    }
+
+    fn interrupt(&self) -> bool {
+        false
     }
 }
 
@@ -1664,6 +1692,86 @@ async fn lua_eval_async_returns_task_uid_and_completes() {
     tokio::time::sleep(Duration::from_millis(300)).await;
 }
 
+/// Keeps the meta each cell was given.
+#[derive(Default)]
+struct MetaEval(std::sync::Mutex<Vec<std::collections::HashMap<String, Value>>>);
+
+#[async_trait::async_trait]
+impl bsrs::qs::LuaEvaluator for MetaEval {
+    async fn eval_cell(
+        &self,
+        _source: &str,
+        meta: std::collections::HashMap<String, Value>,
+    ) -> bsrs::qs::EvalResult {
+        self.0.lock().unwrap().push(meta);
+        bsrs::qs::EvalResult {
+            stdout: String::new(),
+            return_value: None,
+            error: None,
+        }
+    }
+
+    fn running(&self) -> bool {
+        false
+    }
+
+    fn interrupt(&self) -> bool {
+        false
+    }
+}
+
+/// `lua_eval`'s `meta` and `function_execute`'s `item.meta` reach the cell
+/// as given; one that is not an object is refused, no cell run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn code_requests_hand_their_meta_to_the_cell() {
+    let ev = Arc::new(MetaEval::default());
+    let shutdown = spawn_server_with_eval(Registry::new(), ev.clone());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let req = req_socket(shutdown.control_endpoint());
+    let meta = json!({"gate_token": "T-1", "gate_req": "R-1"});
+
+    let r = rpc(&req, "lua_eval", json!({"source": "1", "meta": meta}));
+    assert_eq!(r["success"], true, "{r}");
+    let r = rpc(&req, "lua_eval", json!({"source": "1"}));
+    assert_eq!(r["success"], true, "{r}");
+    let item = json!({"item_type": "function", "name": "f", "meta": meta});
+    let r = rpc(&req, "function_execute", json!({"item": item}));
+    assert_eq!(r["success"], true, "{r}");
+    for refused in [
+        rpc(&req, "lua_eval", json!({"source": "1", "meta": "T-1"})),
+        rpc(
+            &req,
+            "function_execute",
+            json!({"item": {"name": "f", "meta": [1]}}),
+        ),
+    ] {
+        assert_eq!(refused["success"], false, "{refused}");
+        assert!(
+            refused["msg"].as_str().unwrap().contains("meta"),
+            "{refused}"
+        );
+    }
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while ev.0.lock().unwrap().len() < 3 {
+        assert!(std::time::Instant::now() < deadline, "cells did not run");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let given: Vec<Value> =
+        ev.0.lock()
+            .unwrap()
+            .iter()
+            .map(|m| Value::Object(m.clone().into_iter().collect()))
+            .collect();
+    assert_eq!(given.len(), 3);
+    assert!(given.contains(&meta), "{given:?}");
+    assert!(given.contains(&json!({})), "{given:?}");
+    assert_eq!(given.iter().filter(|g| **g == meta).count(), 2, "{given:?}");
+
+    shutdown.shutdown();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lua_eval_running_state_visible_during_eval() {
     let reg = Registry::new();
@@ -1676,6 +1784,13 @@ async fn lua_eval_running_state_visible_during_eval() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     let s = rpc(&req, "task_status", json!({"task_uid": uid}));
     assert_eq!(s["status"], "running", "{s}");
+    // A running task's result says nothing of its end.
+    let r = rpc(&req, "task_result", json!({"task_uid": uid}));
+    assert_eq!(
+        (&r["status"], &r["result"]),
+        (&json!("running"), &json!({ "task_uid": uid })),
+        "{r}"
+    );
 
     let mut completed = false;
     for _ in 0..30 {
@@ -1743,9 +1858,364 @@ struct PanickingEval;
 
 #[async_trait::async_trait]
 impl bsrs::qs::LuaEvaluator for PanickingEval {
-    async fn eval(&self, _source: &str) -> bsrs::qs::EvalResult {
+    async fn eval_cell(
+        &self,
+        _source: &str,
+        _meta: std::collections::HashMap<String, Value>,
+    ) -> bsrs::qs::EvalResult {
         panic!("synthetic eval panic");
     }
+
+    fn running(&self) -> bool {
+        false
+    }
+
+    fn interrupt(&self) -> bool {
+        false
+    }
+}
+
+// -- kernel_interrupt ---------------------------------------------------------
+
+/// A server whose `lua_eval` runs in the daemon's Lua interpreter.
+#[cfg(feature = "host")]
+fn spawn_lua_server(reg: Registry) -> ServerShutdown {
+    let engine_slot = Arc::new(tokio::sync::Mutex::new(None));
+    let ev = Arc::new(bsrs::host::manager_lua::ManagerLuaState::new(
+        engine_slot.clone(),
+        Arc::new(reg.clone()),
+    ));
+    let server = Server::builder()
+        .control_address("tcp://127.0.0.1:*")
+        .document_address("tcp://127.0.0.1:*")
+        .registry(reg)
+        .engine_slot(engine_slot)
+        .lua_evaluator(ev)
+        .build()
+        .expect("server build");
+    let shutdown = server.shutdown_handle();
+    tokio::spawn(async move {
+        let _ = server.run_async().await;
+    });
+    shutdown
+}
+
+/// Poll until `done` holds of the answer to `method`, for up to 5 s.
+#[cfg(feature = "host")]
+async fn poll(req: &Socket, method: &str, params: Value, done: impl Fn(&Value) -> bool) -> Value {
+    let mut last = Value::Null;
+    for _ in 0..100 {
+        last = rpc(req, method, params.clone());
+        if done(&last) {
+            return last;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("{method} never answered as expected; last: {last}");
+}
+
+#[cfg(feature = "host")]
+async fn open_environment(req: &Socket) {
+    rpc(req, "environment_open", json!({}));
+    poll(req, "status", json!({}), |s| s["manager_state"] == "idle").await;
+}
+
+/// Keeps the start document of every run in each environment it opens.
+#[cfg(feature = "host")]
+struct CatchStarts(Arc<std::sync::Mutex<Vec<Value>>>);
+
+#[cfg(feature = "host")]
+#[async_trait::async_trait]
+impl bsrs::qs::EnvironmentHook for CatchStarts {
+    async fn environment_opened(
+        &self,
+        re: &Arc<bsrs::engine::RunEngine>,
+    ) -> bsrs::core::Result<()> {
+        let starts = self.0.clone();
+        re.subscribe(Arc::new(move |d: &bsrs::event_model::Document| {
+            if let bsrs::event_model::Document::Start(s) = d {
+                starts
+                    .lock()
+                    .unwrap()
+                    .push(serde_json::to_value(s).unwrap());
+            }
+        }));
+        Ok(())
+    }
+}
+
+/// A `lua_eval` cell's `meta` lands in the start document of every run the
+/// cell opens, over the wire and through the daemon's interpreter.
+#[cfg(feature = "host")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lua_eval_cells_meta_lands_in_each_of_its_runs() {
+    let starts = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let reg = Registry::new();
+    let engine_slot = Arc::new(tokio::sync::Mutex::new(None));
+    let ev = Arc::new(bsrs::host::manager_lua::ManagerLuaState::new(
+        engine_slot.clone(),
+        Arc::new(reg.clone()),
+    ));
+    let server = Server::builder()
+        .control_address("tcp://127.0.0.1:*")
+        .document_address("tcp://127.0.0.1:*")
+        .registry(reg)
+        .engine_slot(engine_slot)
+        .lua_evaluator(ev)
+        .environment_hook(Arc::new(CatchStarts(starts.clone())))
+        .build()
+        .expect("server build");
+    let shutdown = server.shutdown_handle();
+    tokio::spawn(async move {
+        let _ = server.run_async().await;
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let req = req_socket(shutdown.control_endpoint());
+    open_environment(&req).await;
+
+    let source = r#"
+local function one() coroutine.yield(msg.open_run({plan_name = "one"}))
+    coroutine.yield(msg.close_run("success")) end
+RE:run(plan(one))
+RE:run(plan(one))
+"#;
+    let meta = json!({"gate_token": "T-1", "gate_req": "R-1"});
+    let r = rpc(&req, "lua_eval", json!({"source": source, "meta": meta}));
+    assert_eq!(r["success"], true, "{r}");
+    let uid = r["task_uid"].clone();
+    let done = poll(&req, "task_result", json!({"task_uid": uid}), |r| {
+        r["status"] == "completed"
+    })
+    .await;
+    assert_eq!(done["result"]["success"], true, "{done}");
+
+    let starts = starts.lock().unwrap().clone();
+    assert_eq!(starts.len(), 2, "{starts:?}");
+    for s in &starts {
+        assert_eq!(
+            (&s["gate_token"], &s["gate_req"]),
+            (&meta["gate_token"], &meta["gate_req"])
+        );
+    }
+    shutdown.shutdown();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+}
+
+/// `kernel_interrupt` stops the `lua_eval` running in the interpreter, only
+/// when asked with `interrupt_task`, and only that one.
+#[cfg(feature = "host")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn kernel_interrupt_stops_the_running_lua_eval() {
+    let shutdown = spawn_lua_server(Registry::new());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let req = req_socket(shutdown.control_endpoint());
+    let r = rpc(&req, "kernel_interrupt", json!({"interrupt_task": true}));
+    assert_eq!(r["success"], false, "{r}");
+    assert!(
+        r["msg"]
+            .as_str()
+            .unwrap()
+            .contains("worker environment does not exist"),
+        "{r}"
+    );
+    let r = rpc(&req, "kernel_interrupt", json!({"interrupt_tasks": true}));
+    assert!(
+        r["msg"].as_str().unwrap().contains("unsupported parameter"),
+        "{r}"
+    );
+    open_environment(&req).await;
+    assert_no_running_cell(&req);
+
+    let r = rpc(
+        &req,
+        "lua_eval",
+        json!({"source": "print('looping')\nwhile true do end"}),
+    );
+    let uid = r["task_uid"].as_str().expect("task_uid").to_owned();
+    // Until the cell starts, there is none to refuse for.
+    let refused = poll(&req, "kernel_interrupt", json!({}), |r| {
+        !r["msg"].as_str().unwrap().contains("no running cell")
+    })
+    .await;
+    assert!(
+        refused["msg"]
+            .as_str()
+            .unwrap()
+            .contains("not allowed to interrupt running task"),
+        "{refused}"
+    );
+    let r = rpc(&req, "kernel_interrupt", json!({"interrupt_task": true}));
+    assert_eq!(r["success"], true, "{r}");
+    let r = poll(&req, "task_result", json!({"task_uid": uid}), |r| {
+        r["status"] != "running"
+    })
+    .await;
+    assert_eq!(r["status"], "failed", "{r}");
+    assert_eq!(r["result"]["stdout"], "looping", "{r}");
+    let tb = r["result"]["traceback"].as_str().unwrap();
+    assert!(tb.contains(bsrs::host::manager_lua::INTERRUPTED), "{r}");
+
+    let r = rpc(&req, "lua_eval", json!({"source": "1 + 1"}));
+    let uid = r["task_uid"].as_str().unwrap().to_owned();
+    let r = poll(&req, "task_result", json!({"task_uid": uid}), |r| {
+        r["status"] != "running"
+    })
+    .await;
+    assert_eq!(r["result"]["return_value"], "2", "{r}");
+    assert_no_running_cell(&req);
+    shutdown.shutdown();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+}
+
+/// Run `source` as a `lua_eval` cell to its end.
+#[cfg(feature = "host")]
+async fn eval_to_end(req: &Socket, source: &str) -> Value {
+    let r = rpc(req, "lua_eval", json!({ "source": source }));
+    let uid = r["task_uid"].as_str().expect("task_uid").to_owned();
+    poll(req, "task_result", json!({ "task_uid": uid }), |r| {
+        r["status"] != "running"
+    })
+    .await
+}
+
+/// `kernel_interrupt` during the cell's own plan aborts the plan, as ^C in
+/// bluesky's `RE(...)`, and the cell ends failed there, for `RE:run` and
+/// `RE:run_async_with` alike.
+#[cfg(feature = "host")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn kernel_interrupt_aborts_the_cells_own_plan() {
+    let shutdown = spawn_lua_server(Registry::new());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let req = req_socket(shutdown.control_endpoint());
+    open_environment(&req).await;
+    let r = eval_to_end(
+        &req,
+        "function long_run()
+            coroutine.yield(msg.open_run())
+            coroutine.yield(msg.sleep(5))
+            coroutine.yield(msg.close_run())
+        end
+        function short_run()
+            coroutine.yield(msg.open_run())
+            coroutine.yield(msg.close_run())
+        end
+        function keep_stop(name, doc) if name == 'stop' then stop = doc end end",
+    )
+    .await;
+    assert_eq!(r["status"], "completed", "{r}");
+
+    for run in [
+        "RE:run(plan(long_run))",
+        "RE:run_async_with(plan(long_run), {subs = {keep_stop}})",
+    ] {
+        let r = rpc(
+            &req,
+            "lua_eval",
+            json!({ "source": format!("stop = nil; {run}; print('after')") }),
+        );
+        let uid = r["task_uid"].as_str().expect("task_uid").to_owned();
+        poll(&req, "status", json!({}), |s| s["re_state"] == "running").await;
+        let asked = std::time::Instant::now();
+        let r = rpc(&req, "kernel_interrupt", json!({"interrupt_task": true}));
+        assert_eq!(r["success"], true, "{r}");
+        let r = poll(&req, "task_result", json!({"task_uid": uid}), |r| {
+            r["status"] != "running"
+        })
+        .await;
+        assert!(
+            asked.elapsed() < Duration::from_secs(2),
+            "{run}: the plan ran on"
+        );
+        assert_eq!(r["status"], "failed", "{run}: {r}");
+        assert_eq!(r["result"]["stdout"], "", "{run}: the cell went on: {r}");
+        let tb = r["result"]["traceback"].as_str().unwrap();
+        assert!(tb.contains(bsrs::host::manager_lua::INTERRUPTED), "{r}");
+        let s = rpc(&req, "status", json!({}));
+        assert_eq!(s["re_state"], "idle", "{s}");
+        assert_no_running_cell(&req);
+    }
+    // The run closed as aborted, for the interrupt.
+    let r = eval_to_end(&req, "stop").await;
+    let stop: Value = serde_json::from_str(r["result"]["return_value"].as_str().unwrap()).unwrap();
+    assert_eq!(stop["exit_status"], "abort", "{stop}");
+    assert_eq!(
+        stop["reason"],
+        bsrs::host::manager_lua::INTERRUPTED,
+        "{stop}"
+    );
+    // The abort was the interrupted run's alone.
+    let r = eval_to_end(&req, "RE:run(plan(short_run))").await;
+    assert!(
+        r["result"]["return_value"]
+            .as_str()
+            .unwrap()
+            .contains("exit_status=success"),
+        "{r}"
+    );
+    shutdown.shutdown();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+}
+
+/// With no cell running, an interrupt hits nothing and is refused, asked
+/// with `interrupt_task` or not.
+#[cfg(feature = "host")]
+fn assert_no_running_cell(req: &Socket) {
+    for params in [json!({"interrupt_task": true}), json!({})] {
+        let r = rpc(req, "kernel_interrupt", params);
+        assert_eq!(r["success"], false, "{r}");
+        assert!(
+            r["msg"].as_str().unwrap().contains("no running cell"),
+            "{r}"
+        );
+    }
+}
+
+/// A queue plan is not the interpreter's to interrupt.
+#[cfg(feature = "host")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn kernel_interrupt_refuses_while_a_plan_runs() {
+    use bsrs::core::msg::Msg;
+    use bsrs::core::plan::plan_box;
+    let mut reg = Registry::new();
+    let factory: bsrs::qs::PlanFactory = Arc::new(|_reg, _args| {
+        Ok(plan_box(async_stream::stream! {
+            loop {
+                yield Msg::Sleep(Duration::from_millis(50));
+            }
+        }))
+    });
+    reg.register_plan("long_loop", factory);
+    let shutdown = spawn_lua_server(reg);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let req = req_socket(shutdown.control_endpoint());
+    open_environment(&req).await;
+    rpc(
+        &req,
+        "queue_item_add",
+        json!({"item": {"name": "long_loop", "args": []}}),
+    );
+    rpc(&req, "queue_start", json!({}));
+    poll(&req, "status", json!({}), |s| s["re_state"] == "running").await;
+
+    let r = rpc(&req, "kernel_interrupt", json!({"interrupt_task": true}));
+    assert!(
+        r["msg"]
+            .as_str()
+            .unwrap()
+            .contains("not allowed to interrupt running plan"),
+        "{r}"
+    );
+    let r = rpc(&req, "kernel_interrupt", json!({"interrupt_plan": true}));
+    assert_eq!(r["success"], false, "{r}");
+    assert!(
+        r["msg"].as_str().unwrap().contains("re_pause or re_abort"),
+        "{r}"
+    );
+
+    rpc(&req, "re_abort", json!({}));
+    poll(&req, "status", json!({}), |s| s["manager_state"] == "idle").await;
+    shutdown.shutdown();
+    tokio::time::sleep(Duration::from_millis(300)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2150,9 +2620,20 @@ async fn status_reports_paused_while_engine_paused() {
         "queue_item_add",
         json!({"item": {"name": "pausable_loop", "args": []}}),
     );
+    let r = rpc(&req, "status", json!({}));
+    assert_eq!(
+        r["re_state"], "idle",
+        "an open environment, nothing run: {r}"
+    );
     rpc(&req, "queue_start", json!({}));
-    let r = poll_status(&req, |s| s["manager_state"] == "executing_queue").await;
-    assert_eq!(r["manager_state"], "executing_queue", "{r}");
+    // The manager's state and the RE's each in its own field, as bluesky
+    // reports them.
+    let r = poll_status(&req, |s| s["re_state"] == "running").await;
+    assert_eq!(
+        (&r["manager_state"], &r["re_state"]),
+        (&json!("executing_queue"), &json!("running")),
+        "{r}"
+    );
 
     // Deferred pause lands at the next Checkpoint; status must surface it.
     let r = rpc(&req, "re_pause", json!({"option": "deferred"}));
@@ -2178,6 +2659,7 @@ async fn status_reports_paused_while_engine_paused() {
     rpc(&req, "re_stop", json!({}));
     let r = poll_status(&req, |s| s["manager_state"] == "idle").await;
     assert_eq!(r["manager_state"], "idle", "{r}");
+    assert_eq!(r["re_state"], "idle", "{r}");
 
     shutdown.shutdown();
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -2214,6 +2696,99 @@ async fn re_pause_rejected_when_no_plan_running() {
     let r = poll_status(&req, |s| s["manager_state"] == "executing_queue").await;
     assert_eq!(r["manager_state"], "executing_queue", "{r}");
     rpc(&req, "re_stop", json!({}));
+    let r = poll_status(&req, |s| s["manager_state"] == "idle").await;
+    assert_eq!(r["manager_state"], "idle", "{r}");
+
+    shutdown.shutdown();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+}
+
+/// After an aborted run nothing runs: `re_pause`, `re_abort` and `re_stop`
+/// are refused, no pause latches onto the next plan, and the environment
+/// closes as from any idle engine.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn run_control_after_an_aborted_run_is_refused() {
+    let mut reg = Registry::new();
+    register_pausable_loop(&mut reg, "pausable_loop");
+    let shutdown = spawn_server(reg);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let req = req_socket(shutdown.control_endpoint());
+    rpc(&req, "environment_open", json!({}));
+
+    let r = rpc(&req, "re_abort", json!({}));
+    assert_eq!(r["success"], false, "nothing to abort yet: {r}");
+
+    let item = json!({"item": {"name": "pausable_loop", "args": []}});
+    rpc(&req, "queue_item_add", item.clone());
+    rpc(&req, "queue_start", json!({}));
+    poll_status(&req, |s| s["manager_state"] == "executing_queue").await;
+    let r = rpc(&req, "re_abort", json!({}));
+    assert_eq!(r["success"], true, "{r}");
+    let r = poll_status(&req, |s| s["manager_state"] == "idle").await;
+    assert_eq!(r["manager_state"], "idle", "{r}");
+
+    for method in ["re_pause", "re_abort", "re_stop"] {
+        let r = rpc(&req, method, json!({"option": "immediate"}));
+        assert_eq!(r["success"], false, "{method} after the abort: {r}");
+        assert!(
+            r["msg"].as_str().unwrap().contains("no plan is running"),
+            "{r}"
+        );
+    }
+    let r = rpc(&req, "status", json!({}));
+    assert_eq!(r["pause_pending"], false, "{r}");
+
+    // The next plan runs unpaused, with no pause reported pending.
+    rpc(&req, "queue_item_add", item);
+    rpc(&req, "queue_start", json!({}));
+    let r = poll_status(&req, |s| s["manager_state"] == "executing_queue").await;
+    assert_eq!(r["pause_pending"], false, "{r}");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let r = rpc(&req, "status", json!({}));
+    assert_eq!(r["manager_state"], "executing_queue", "{r}");
+    rpc(&req, "re_abort", json!({}));
+    poll_status(&req, |s| s["manager_state"] == "idle").await;
+
+    let r = rpc(&req, "environment_close", json!({}));
+    assert_eq!(
+        r["success"], true,
+        "an aborted run leaves the engine idle: {r}"
+    );
+
+    shutdown.shutdown();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+}
+
+/// A paused plan is not paused again, as bluesky-queueserver pauses only a
+/// running engine; the refusal leaves it paused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn re_pause_of_a_paused_plan_is_refused() {
+    let mut reg = Registry::new();
+    register_pausable_loop(&mut reg, "pausable_loop");
+    let shutdown = spawn_server(reg);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let req = req_socket(shutdown.control_endpoint());
+    rpc(&req, "environment_open", json!({}));
+    rpc(
+        &req,
+        "queue_item_add",
+        json!({"item": {"name": "pausable_loop", "args": []}}),
+    );
+    rpc(&req, "queue_start", json!({}));
+    poll_status(&req, |s| s["manager_state"] == "executing_queue").await;
+    let r = rpc(&req, "re_pause", json!({"option": "immediate"}));
+    assert_eq!(r["success"], true, "{r}");
+    poll_status(&req, |s| s["manager_state"] == "paused").await;
+
+    let r = rpc(&req, "re_pause", json!({"option": "immediate"}));
+    assert_eq!(r["success"], false, "{r}");
+    assert!(r["msg"].as_str().unwrap().contains("already paused"), "{r}");
+    let r = rpc(&req, "status", json!({}));
+    assert_eq!(r["manager_state"], "paused", "{r}");
+    assert_eq!(r["pause_pending"], false, "{r}");
+
+    let r = rpc(&req, "re_abort", json!({}));
+    assert_eq!(r["success"], true, "a paused plan is aborted: {r}");
     let r = poll_status(&req, |s| s["manager_state"] == "idle").await;
     assert_eq!(r["manager_state"], "idle", "{r}");
 
@@ -2728,7 +3303,7 @@ impl bsrs::qs::EnvironmentHook for MarkingHook {
             [("opened_by_hook".to_string(), json!(n))]
                 .into_iter()
                 .collect(),
-        );
+        )?;
         Ok(())
     }
 }
@@ -2956,4 +3531,707 @@ async fn a_failed_item_leaves_the_queue_standing_when_the_worker_frees() {
 
     shutdown.shutdown();
     tokio::time::sleep(Duration::from_millis(300)).await;
+}
+
+/// Asserts `m` is the next message of the run `seq` tracks: same run id,
+/// sequence number one past the last.
+fn assert_next_seq(m: &Value, seq: &mut (String, u64)) {
+    assert_eq!(m["run_id"], json!(seq.0), "{m}");
+    seq.1 += 1;
+    assert_eq!(m["seq"], json!(seq.1), "{m}");
+}
+
+/// Next `QS_Request` message on `sub`, or `None` after 200 ms.
+fn next_request(sub: &Socket) -> Option<Value> {
+    let msg = sub.recv_timeout(Duration::from_millis(200)).ok()?;
+    assert_eq!(msg.len(), 2, "request message is [topic, json]");
+    assert_eq!(
+        msg.part_slice(0).unwrap(),
+        bsrs::qs::REQUEST_TOPIC.as_bytes()
+    );
+    Some(serde_json::from_slice(msg.part_slice(1).unwrap()).unwrap())
+}
+
+// The request stream carries exactly the requests the RBAC gate admitted,
+// each with its outcome, and never a credential. Boundaries: admitted+ok,
+// admitted+failed (lock), denied (absent from the stream), with/without key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn request_pub_publishes_admitted_requests_without_credentials() {
+    let toml = r#"
+        default_group = "viewer"
+        [user_groups.viewer]
+        read_only = true
+        [user_groups.staff]
+        allowed_plans = [".*"]
+        allowed_devices = [".*"]
+        [api_keys]
+        "staff-key" = "staff"
+        "other-key" = "staff"
+    "#;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("permissions.toml");
+    std::fs::write(&path, toml).unwrap();
+
+    let mut reg = Registry::new();
+    reg.register_plan_count("count");
+    let server = Server::builder()
+        .control_address("tcp://127.0.0.1:*")
+        .document_address("tcp://127.0.0.1:*")
+        .request_address("tcp://127.0.0.1:*")
+        .registry(reg)
+        .permissions_path(path)
+        .build()
+        .expect("server build");
+    let request_endpoint = server.request_endpoint().expect("bound").to_string();
+    let shutdown = server.shutdown_handle();
+    tokio::spawn(async move {
+        let _ = server.run_async().await;
+    });
+    let req = req_socket(shutdown.control_endpoint());
+
+    let sub = omq::Context::new().blocking_socket(SocketType::Sub, Options::default());
+    sub.subscribe(bsrs::qs::REQUEST_TOPIC.as_bytes()).unwrap();
+    sub.connect(request_endpoint.as_str()).unwrap();
+    // PUB drops messages until the subscription lands: ping until one
+    // arrives, then drain the rest.
+    let mut joined = false;
+    for _ in 0..25 {
+        rpc(&req, "ping", json!({}));
+        if next_request(&sub).is_some() {
+            joined = true;
+            break;
+        }
+    }
+    assert!(joined, "subscriber never received a request message");
+    while next_request(&sub).is_some() {}
+
+    // Admitted, with a key: published without the key, fingerprinted.
+    let r = rpc(&req, "status", json!({"api_key": "staff-key"}));
+    assert_eq!(r["success"], true);
+    let m = next_request(&sub).expect("status published");
+    // From here on every message must be numbered one past the last.
+    let mut seq = (
+        m["run_id"].as_str().expect("run_id").to_string(),
+        m["seq"].as_u64().expect("seq"),
+    );
+    assert_eq!(m["method"], "status");
+    assert_eq!(m["params"], json!({}));
+    assert_eq!(m["user_group"], "staff");
+    assert_eq!(m["outcome"], json!({"success": true, "msg": ""}));
+    let id = m["api_key_id"].as_str().expect("api_key_id").to_string();
+    assert!(
+        id.len() == "sha256:".len() + 16 && id.starts_with("sha256:"),
+        "{id}"
+    );
+    assert!(m["time"].as_f64().unwrap() > 0.0);
+    assert!(!m.to_string().contains("staff-key"), "{m}");
+
+    // Same key, same id; another key, another id.
+    rpc(&req, "ping", json!({"api_key": "staff-key"}));
+    let m = next_request(&sub).unwrap();
+    assert_next_seq(&m, &mut seq);
+    assert_eq!(m["api_key_id"], json!(id));
+    rpc(&req, "ping", json!({"api_key": "other-key"}));
+    let m = next_request(&sub).unwrap();
+    assert_next_seq(&m, &mut seq);
+    assert_ne!(m["api_key_id"], json!(id));
+
+    // Denied: the viewer may not add. The next message is the ping after
+    // it, numbered without a gap, so the denied request was never
+    // published and took no number.
+    let r = rpc(&req, "queue_item_add", json!({"item": {"name": "count"}}));
+    assert_eq!(r["success"], false, "viewer add must be denied: {r}");
+    rpc(&req, "ping", json!({}));
+    let m = next_request(&sub).expect("ping after denial");
+    assert_next_seq(&m, &mut seq);
+    assert_eq!(m["method"], "ping");
+    assert_eq!(m["api_key_id"], Value::Null);
+    assert_eq!(m["user_group"], "viewer");
+
+    // lock_key is a credential too.
+    let r = rpc(
+        &req,
+        "lock",
+        json!({"api_key": "staff-key", "lock_key": "lk-secret", "queue": true}),
+    );
+    assert_eq!(r["success"], true, "{r}");
+    let m = next_request(&sub).expect("lock published");
+    assert_next_seq(&m, &mut seq);
+    assert_eq!(m["method"], "lock");
+    assert_eq!(m["params"], json!({"queue": true}));
+    assert!(!m.to_string().contains("lk-secret"), "{m}");
+
+    // Admitted by RBAC, refused by the lock: published with the failure.
+    let r = rpc(
+        &req,
+        "queue_item_add",
+        json!({"api_key": "staff-key", "item": {"name": "count"}}),
+    );
+    assert_eq!(r["success"], false, "{r}");
+    let m = next_request(&sub).expect("locked add published");
+    assert_next_seq(&m, &mut seq);
+    assert_eq!(m["method"], "queue_item_add");
+    assert_eq!(m["params"], json!({"item": {"name": "count"}}));
+    assert_eq!(m["outcome"]["success"], false);
+    assert_eq!(m["outcome"]["msg"], r["msg"]);
+
+    shutdown.shutdown();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+}
+
+// A group's allowed_methods is enforced on the wire: a listed method runs,
+// an unlisted one is refused as a permission failure, and a group without
+// a list is not affected.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rbac_allowed_methods_limits_a_group_to_its_list() {
+    let toml = r#"
+        default_group = "primary"
+        [user_groups.primary]
+        allowed_plans = [".*"]
+        allowed_devices = [".*"]
+        [user_groups.gate]
+        allowed_plans = [".*"]
+        allowed_devices = [".*"]
+        allowed_methods = ["status", "queue_get"]
+        [api_keys]
+        "gate-key" = "gate"
+    "#;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("permissions.toml");
+    std::fs::write(&path, toml).unwrap();
+    let shutdown = spawn_server_with_perms(Registry::new(), path);
+    let req = req_socket(shutdown.control_endpoint());
+
+    let r = rpc(&req, "status", json!({"api_key": "gate-key"}));
+    assert_eq!(r["success"], true, "{r}");
+    let r = rpc(&req, "queue_clear", json!({"api_key": "gate-key"}));
+    assert_eq!(r["success"], false, "{r}");
+    assert!(
+        r["msg"].as_str().unwrap().contains("allowed_methods"),
+        "{r}"
+    );
+    // No key: the default group has no list.
+    let r = rpc(&req, "queue_clear", json!({}));
+    assert_eq!(r["success"], true, "{r}");
+
+    shutdown.shutdown();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+}
+
+// With a CURVE key the request stream is a CURVE server too: a subscriber
+// holding the server's public key receives it, a plaintext one does not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn request_pub_uses_the_server_curve_key() {
+    let (server_pub, server_priv) = bsrs::qs::generate_zmq_keys().unwrap();
+    let (client_pub, client_priv) = bsrs::qs::generate_zmq_keys().unwrap();
+    let server = Server::builder()
+        .control_address("tcp://127.0.0.1:*")
+        .document_address("tcp://127.0.0.1:*")
+        .request_address("tcp://127.0.0.1:*")
+        .registry(Registry::new())
+        .curve_private_key(&server_priv)
+        .build()
+        .expect("server build");
+    let request_endpoint = server.request_endpoint().expect("bound").to_string();
+    let shutdown = server.shutdown_handle();
+    tokio::spawn(async move {
+        let _ = server.run_async().await;
+    });
+    let req = curve_req_socket(
+        shutdown.control_endpoint(),
+        &server_pub,
+        &client_pub,
+        &client_priv,
+    );
+
+    let curve_sub = omq::Context::new().blocking_socket(
+        SocketType::Sub,
+        Options::default().curve_client(
+            CurveKeypair::generate(),
+            CurvePublicKey::from_z85(&server_pub).unwrap(),
+        ),
+    );
+    curve_sub
+        .subscribe(bsrs::qs::REQUEST_TOPIC.as_bytes())
+        .unwrap();
+    curve_sub.connect(request_endpoint.as_str()).unwrap();
+    let plain_sub = omq::Context::new().blocking_socket(SocketType::Sub, Options::default());
+    plain_sub
+        .subscribe(bsrs::qs::REQUEST_TOPIC.as_bytes())
+        .unwrap();
+    plain_sub.connect(request_endpoint.as_str()).unwrap();
+
+    let mut received = false;
+    for _ in 0..25 {
+        rpc(&req, "ping", json!({}));
+        if next_request(&curve_sub).is_some() {
+            received = true;
+            break;
+        }
+    }
+    assert!(
+        received,
+        "CURVE subscriber never received a request message"
+    );
+    // Both subscribers have had as long as the CURVE one needed to join.
+    for _ in 0..3 {
+        rpc(&req, "ping", json!({}));
+    }
+    assert!(
+        next_request(&plain_sub).is_none(),
+        "a plaintext subscriber received the CURVE request stream"
+    );
+
+    shutdown.shutdown();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+}
+
+#[test]
+fn request_pub_is_off_by_default() {
+    let server = Server::builder()
+        .control_address("tcp://127.0.0.1:*")
+        .document_address("tcp://127.0.0.1:*")
+        .registry(Registry::new())
+        .build()
+        .expect("server build");
+    assert_eq!(server.request_endpoint(), None);
+}
+
+/// A server whose documents go to a known port, and a subscriber to them
+/// that has joined (PUB drops what it sends before the subscription lands).
+fn spawn_server_with_documents(reg: Registry) -> (ServerShutdown, Socket) {
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let documents = format!("tcp://127.0.0.1:{port}");
+    let server = Server::builder()
+        .control_address("tcp://127.0.0.1:*")
+        .document_address(documents.as_str())
+        .registry(reg)
+        .build()
+        .expect("server build");
+    let shutdown = server.shutdown_handle();
+    tokio::spawn(async move {
+        let _ = server.run_async().await;
+    });
+    let sub = omq::Context::new().blocking_socket(SocketType::Sub, Options::default());
+    sub.subscribe(&b""[..]).unwrap();
+    sub.connect(documents.as_str()).unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    (shutdown, sub)
+}
+
+/// The documents published until the stop, as (name, body).
+fn documents_to_stop(sub: &Socket) -> Vec<(String, Value)> {
+    let mut docs = Vec::new();
+    loop {
+        let msg = sub.recv_timeout(RPC_TIMEOUT).expect("a document");
+        let msg = msg.part_slice(0).unwrap();
+        let mut parts = msg.splitn(3, |&b| b == b' ');
+        let (_, name, body) = (parts.next(), parts.next().unwrap(), parts.next().unwrap());
+        let name = std::str::from_utf8(name).unwrap().to_owned();
+        let body: Value = rmp_serde::from_slice(body).unwrap();
+        let stop = name == "stop";
+        docs.push((name, body));
+        if stop {
+            return docs;
+        }
+    }
+}
+
+/// bluesky-queueserver carries a queue item's `meta` into the run: the
+/// item as `queue_item_add` takes it keeps it, and its keys land in the
+/// RunStart and stay on the history item.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_items_meta_from_queue_item_add_lands_in_its_runstart() {
+    let mut reg = Registry::new();
+    reg.register_readable("det1", SoftDetector::new("det1") as Arc<dyn ReadableObj>);
+    reg.register_plan_count("count");
+    let (shutdown, sub) = spawn_server_with_documents(reg);
+    let req = req_socket(shutdown.control_endpoint());
+    assert_eq!(rpc(&req, "environment_open", json!({}))["success"], true);
+    let meta = json!({ "gate_token": "tok-1", "gate_req": "R-7" });
+    let r = rpc(
+        &req,
+        "queue_item_add",
+        json!({"item": {"name": "count", "args": ["det1", 1], "meta": meta}}),
+    );
+    assert_eq!(r["success"], true, "{r}");
+    assert_eq!(r["item"]["meta"], meta);
+    assert_eq!(rpc(&req, "queue_start", json!({}))["success"], true);
+    let docs = documents_to_stop(&sub);
+    let start = &docs.iter().find(|(n, _)| n == "start").expect("a start").1;
+    assert_eq!(start["gate_token"], "tok-1");
+    assert_eq!(start["gate_req"], "R-7");
+    let mut history = Value::Null;
+    for _ in 0..50 {
+        history = rpc(&req, "history_get", json!({}));
+        if history["items"].as_array().is_some_and(|i| !i.is_empty()) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(history["items"][0]["meta"], meta);
+    shutdown.shutdown();
+}
+
+/// A plan item whose `meta` is not an object is refused on every path that
+/// takes one, the queue left as it was, rather than queued to run unmarked;
+/// a null `meta` is no meta and is taken.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_item_whose_meta_is_not_an_object_is_refused() {
+    let mut reg = Registry::new();
+    reg.register_readable("det1", SoftDetector::new("det1") as Arc<dyn ReadableObj>);
+    reg.register_plan_count("count");
+    let (shutdown, _sub) = spawn_server_with_documents(reg);
+    let req = req_socket(shutdown.control_endpoint());
+    assert_eq!(rpc(&req, "environment_open", json!({}))["success"], true);
+    let item = |meta: Value| json!({"name": "count", "args": ["det1", 1], "meta": meta});
+    let refused = |r: &Value| {
+        assert_eq!(r["success"], false, "{r}");
+        assert!(r.to_string().contains("item.meta must be an object"), "{r}");
+    };
+
+    refused(&rpc(
+        &req,
+        "queue_item_add",
+        json!({"item": item(json!("tok-1"))}),
+    ));
+    let batch = json!({"items": [item(json!({"gate_token": "tok-1"})), item(json!(["tok-1"]))]});
+    let r = rpc(&req, "queue_item_add_batch", batch);
+    refused(&r);
+    assert_eq!(r["results"][0]["success"], true, "{r}");
+    refused(&r["results"][1]);
+    refused(&rpc(
+        &req,
+        "queue_item_execute",
+        json!({"item": item(json!(7))}),
+    ));
+    assert_eq!(rpc(&req, "queue_get", json!({}))["items"], json!([]));
+
+    let r = rpc(&req, "queue_item_add", json!({"item": item(Value::Null)}));
+    assert_eq!(r["success"], true, "{r}");
+    let uid = r["item"]["item_uid"].clone();
+    let mut update = item(json!(false));
+    update["item_uid"] = uid;
+    refused(&rpc(&req, "queue_item_update", json!({"item": update})));
+    let queue = rpc(&req, "queue_get", json!({}));
+    assert_eq!(queue["items"].as_array().map(Vec::len), Some(1), "{queue}");
+    assert_eq!(queue["items"][0]["meta"], Value::Null, "{queue}");
+    assert_eq!(rpc(&req, "status", json!({}))["manager_state"], "idle");
+    shutdown.shutdown();
+}
+
+/// Every history entry lists the runs its item opened, as bluesky's
+/// `result.run_uids` does: a plan its run's uid, an instruction none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn history_names_the_runs_each_item_opened() {
+    let mut reg = Registry::new();
+    reg.register_readable("det1", SoftDetector::new("det1") as Arc<dyn ReadableObj>);
+    reg.register_plan_count("count");
+    let (shutdown, sub) = spawn_server_with_documents(reg);
+    let req = req_socket(shutdown.control_endpoint());
+    assert_eq!(rpc(&req, "environment_open", json!({}))["success"], true);
+    for item in [
+        json!({"name": "count", "args": ["det1", 1]}),
+        json!({"item_type": "instruction", "name": "queue_stop"}),
+    ] {
+        let r = rpc(&req, "queue_item_add", json!({ "item": item }));
+        assert_eq!(r["success"], true, "{r}");
+    }
+    assert_eq!(rpc(&req, "queue_start", json!({}))["success"], true);
+    let docs = documents_to_stop(&sub);
+    let start = &docs.iter().find(|(n, _)| n == "start").expect("a start").1;
+    let mut history = Value::Null;
+    for _ in 0..50 {
+        history = rpc(&req, "history_get", json!({}));
+        if history["items"].as_array().is_some_and(|i| i.len() == 2) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let items = history["items"].as_array().expect("history items");
+    let plan = items
+        .iter()
+        .find(|i| i["name"] == "count")
+        .expect("{history}");
+    assert_eq!(plan["result"]["run_uids"], json!([start["uid"]]), "{plan}");
+    let stop = items
+        .iter()
+        .find(|i| i["name"] == "queue_stop")
+        .expect("{history}");
+    assert_eq!(stop["result"]["run_uids"], json!([]), "{stop}");
+    shutdown.shutdown();
+}
+
+/// bluesky's `mv(device, target)` item, executed at once, moves the device
+/// and is archived as having opened no run; a device that cannot move is
+/// refused before anything runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bluesky_mv_item_moves_its_device() {
+    let motor = Arc::new(SoftMotor::new("m1", Some(0.0)));
+    let mut reg = Registry::new();
+    reg.register_positioner("m1", motor.clone());
+    reg.register_readable("det1", SoftDetector::new("det1") as Arc<dyn ReadableObj>);
+    reg.register_plan_mv("mv");
+    let shutdown = spawn_server(reg);
+    let req = req_socket(shutdown.control_endpoint());
+    assert_eq!(rpc(&req, "environment_open", json!({}))["success"], true);
+    let mv = |args: Value| json!({"item": {"item_type": "plan", "name": "mv", "args": args}});
+
+    let r = rpc(&req, "queue_item_execute", mv(json!(["det1", 1.0])));
+    assert_eq!(r["success"], false, "{r}");
+    assert_eq!(
+        r["msg"],
+        "plan build failed: mv: det1 is not a movable device"
+    );
+
+    let r = rpc(&req, "queue_item_execute", mv(json!(["m1", 0.5])));
+    assert_eq!(r["success"], true, "{r}");
+    let mut history = Value::Null;
+    for _ in 0..50 {
+        history = rpc(&req, "history_get", json!({}));
+        if history["items"].as_array().is_some_and(|i| !i.is_empty()) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let result = &history["items"][0]["result"];
+    assert_eq!(result["exit_status"], "no-run", "{history}");
+    assert_eq!(result["run_uids"], json!([]), "{history}");
+    assert_eq!(motor.locate_dyn().await.unwrap().readback, 0.5);
+    shutdown.shutdown();
+}
+
+/// bluesky's `count(detectors, num)` item, the detector list first, counts
+/// those detectors: the start names them and each reading is an event.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bluesky_count_item_reads_its_detectors() {
+    let mut reg = Registry::new();
+    reg.register_readable("det1", SoftDetector::new("det1") as Arc<dyn ReadableObj>);
+    reg.register_plan_count("count");
+    let (shutdown, sub) = spawn_server_with_documents(reg);
+    let req = req_socket(shutdown.control_endpoint());
+    assert_eq!(rpc(&req, "environment_open", json!({}))["success"], true);
+    let r = rpc(
+        &req,
+        "queue_item_add",
+        json!({"item": {"name": "count", "args": [["det1"]], "kwargs": {"num": 2}}}),
+    );
+    assert_eq!(r["success"], true, "{r}");
+    assert_eq!(rpc(&req, "queue_start", json!({}))["success"], true);
+    let docs = documents_to_stop(&sub);
+    let start = &docs.iter().find(|(n, _)| n == "start").expect("a start").1;
+    assert_eq!(start["detectors"], json!(["det1"]));
+    assert_eq!(docs.iter().filter(|(n, _)| n == "event").count(), 2);
+    shutdown.shutdown();
+}
+
+/// The documents of one run, by name.
+fn named<'a>(docs: &'a [(String, Value)], name: &str) -> Vec<&'a Value> {
+    docs.iter()
+        .filter(|(n, _)| n == name)
+        .map(|(_, body)| body)
+        .collect()
+}
+
+/// The first history item, once there is one.
+async fn first_history_item(req: &Socket) -> Value {
+    for _ in 0..50 {
+        let history = rpc(req, "history_get", json!({}));
+        if history["items"].as_array().is_some_and(|i| !i.is_empty()) {
+            return history["items"][0].clone();
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("no history item");
+}
+
+/// A `scan` item, by keyword as the gate sends it, opens one run: its one
+/// descriptor holds the motor and the detector, each point is an event, and
+/// the item's meta lands in the start. A meta that is not an object is
+/// still refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scan_item_steps_its_motor_in_one_run() {
+    let motor = Arc::new(SoftMotor::new("m1", Some(0.0)));
+    let mut reg = Registry::new();
+    reg.register_positioner("m1", motor.clone());
+    reg.register_readable("det1", SoftDetector::new("det1") as Arc<dyn ReadableObj>);
+    reg.register_plan_scan("scan");
+    let (shutdown, sub) = spawn_server_with_documents(reg);
+    let req = req_socket(shutdown.control_endpoint());
+    assert_eq!(rpc(&req, "environment_open", json!({}))["success"], true);
+    let kwargs =
+        json!({"detectors": ["det1"], "motor": "m1", "start": -1.0, "stop": 1.0, "num": 3});
+    let r = rpc(
+        &req,
+        "queue_item_add",
+        json!({"item": {"name": "scan", "kwargs": kwargs, "meta": "tok-1"}}),
+    );
+    assert_eq!(r["success"], false, "{r}");
+    assert_eq!(r["msg"], "item.meta must be an object", "{r}");
+    let r = rpc(
+        &req,
+        "queue_item_add",
+        json!({"item": {"name": "scan", "kwargs": kwargs, "meta": {"gate_token": "tok-1"}}}),
+    );
+    assert_eq!(r["success"], true, "{r}");
+    assert_eq!(rpc(&req, "queue_start", json!({}))["success"], true);
+
+    let docs = documents_to_stop(&sub);
+    let start = named(&docs, "start");
+    assert_eq!(start.len(), 1, "{docs:?}");
+    assert_eq!(start[0]["plan_name"], "scan");
+    assert_eq!(start[0]["motors"], json!(["m1"]));
+    assert_eq!(start[0]["detectors"], json!(["det1"]));
+    assert_eq!(start[0]["gate_token"], "tok-1");
+    let descriptors = named(&docs, "descriptor");
+    assert_eq!(descriptors.len(), 1, "{docs:?}");
+    let objects = descriptors[0]["object_keys"]
+        .as_object()
+        .expect("object_keys");
+    assert!(
+        objects.contains_key("m1") && objects.contains_key("det1"),
+        "{}",
+        descriptors[0]
+    );
+    let positions: Vec<Value> = named(&docs, "event")
+        .iter()
+        .map(|e| e["data"]["m1"].clone())
+        .collect();
+    assert_eq!(positions, [json!(-1.0), json!(0.0), json!(1.0)], "{docs:?}");
+    assert_eq!(named(&docs, "stop")[0]["exit_status"], "success");
+
+    let item = first_history_item(&req).await;
+    assert_eq!(item["result"]["exit_status"], "success", "{item}");
+    assert_eq!(
+        item["result"]["run_uids"],
+        json!([start[0]["uid"]]),
+        "{item}"
+    );
+    assert_eq!(motor.locate_dyn().await.unwrap().readback, 1.0);
+    shutdown.shutdown();
+}
+
+/// bluesky's `rel_scan(detectors, motor, start, stop, num=)` item, the bounds
+/// positional and `num` by keyword, scans around where the motor is when it
+/// runs, in one run, and puts the motor back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rel_scan_item_scans_around_the_motor_and_puts_it_back() {
+    let motor = Arc::new(SoftMotor::new("m1", Some(5.0)));
+    let mut reg = Registry::new();
+    reg.register_positioner("m1", motor.clone());
+    reg.register_readable("det1", SoftDetector::new("det1") as Arc<dyn ReadableObj>);
+    reg.register_plan_rel_scan("rel_scan");
+    let (shutdown, sub) = spawn_server_with_documents(reg);
+    let req = req_socket(shutdown.control_endpoint());
+    assert_eq!(rpc(&req, "environment_open", json!({}))["success"], true);
+    let r = rpc(
+        &req,
+        "queue_item_add",
+        json!({"item": {"name": "rel_scan", "args": [["det1"], "m1", -1, 1],
+                        "kwargs": {"num": 3}}}),
+    );
+    assert_eq!(r["success"], true, "{r}");
+    assert_eq!(rpc(&req, "queue_start", json!({}))["success"], true);
+
+    let docs = documents_to_stop(&sub);
+    assert_eq!(named(&docs, "start").len(), 1, "{docs:?}");
+    let descriptors = named(&docs, "descriptor");
+    assert_eq!(descriptors.len(), 1, "{docs:?}");
+    let objects = descriptors[0]["object_keys"]
+        .as_object()
+        .expect("object_keys");
+    assert!(
+        objects.contains_key("m1") && objects.contains_key("det1"),
+        "{}",
+        descriptors[0]
+    );
+    let positions: Vec<Value> = named(&docs, "event")
+        .iter()
+        .map(|e| e["data"]["m1"].clone())
+        .collect();
+    assert_eq!(positions, [json!(4.0), json!(5.0), json!(6.0)], "{docs:?}");
+
+    let item = first_history_item(&req).await;
+    assert_eq!(item["result"]["exit_status"], "success", "{item}");
+    assert_eq!(item["result"]["run_uids"].as_array().map(Vec::len), Some(1));
+    assert_eq!(motor.locate_dyn().await.unwrap().readback, 5.0);
+    shutdown.shutdown();
+}
+
+/// `scan` and `rel_scan` export their parameters as `count` does, the motor
+/// typed `Movable` so a client can tell it from the numbers beside it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn plans_allowed_types_a_scans_motor_as_movable() {
+    let mut reg = Registry::new();
+    reg.register_plan_scan("scan");
+    reg.register_plan_rel_scan("rel_scan");
+    let shutdown = spawn_server(reg);
+    let req = req_socket(shutdown.control_endpoint());
+    let r = rpc(&req, "plans_allowed", json!({}));
+    for plan in ["scan", "rel_scan"] {
+        let p = &r["plans_allowed"][plan];
+        assert!(
+            p["description"].as_str().is_some_and(|d| !d.is_empty()),
+            "{r}"
+        );
+        let params: Vec<(Value, Value, Value)> = p["parameters"]
+            .as_array()
+            .expect("parameters")
+            .iter()
+            .map(|x| {
+                assert!(
+                    x["description"].as_str().is_some_and(|d| !d.is_empty()),
+                    "{x}"
+                );
+                assert!(x.get("default").is_none(), "{plan} requires {x}");
+                (
+                    x["name"].clone(),
+                    x["kind"]["value"].clone(),
+                    x["annotation"]["type"].clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            params,
+            [
+                (json!("detectors"), json!(1), json!("typing.List[Readable]")),
+                (json!("motor"), json!(1), json!("Movable")),
+                (json!("start"), json!(1), json!("float")),
+                (json!("stop"), json!(1), json!("float")),
+                (json!("num"), json!(1), json!("int")),
+            ],
+            "{plan}: {r}"
+        );
+    }
+    shutdown.shutdown();
+}
+
+/// A batch whose uids hold something that is not a uid is refused whole,
+/// not run on the rest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_batch_with_a_non_uid_is_refused() {
+    let mut reg = Registry::new();
+    reg.register_plan_count("count");
+    let shutdown = spawn_server(reg);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let req = req_socket(shutdown.control_endpoint());
+    let r = rpc(
+        &req,
+        "queue_item_add",
+        json!({"item": {"name": "count", "args": ["det1", 1]}}),
+    );
+    let uid = r["item"]["item_uid"].clone();
+    for method in ["queue_item_remove_batch", "queue_item_move_batch"] {
+        let r = rpc(&req, method, json!({"uids": [uid, 5], "pos_dest": "front"}));
+        assert_eq!(r["success"], false, "{method}: {r}");
+    }
+    assert_eq!(
+        rpc(&req, "queue_get", json!({}))["items"][0]["item_uid"],
+        uid
+    );
+    shutdown.shutdown();
 }
