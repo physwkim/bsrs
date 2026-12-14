@@ -36,6 +36,8 @@ struct Manager {
     child: Child,
     control: String,
     checkpoints: String,
+    /// The `--metadata` file, when this manager made it up and so removes it.
+    metadata: Option<String>,
 }
 
 impl Drop for Manager {
@@ -47,6 +49,9 @@ impl Drop for Manager {
             let _ = std::fs::remove_file(p);
         }
         let _ = std::fs::remove_file(&self.checkpoints);
+        if let Some(md) = &self.metadata {
+            let _ = std::fs::remove_file(md);
+        }
     }
 }
 
@@ -54,8 +59,22 @@ fn spawn_manager() -> Manager {
     spawn_manager_with(&[], &[])
 }
 
-#[allow(clippy::zombie_processes)]
 fn spawn_manager_with(extra_args: &[&str], envs: &[(&str, &str)]) -> Manager {
+    // Like the checkpoint journal: the default ~/.bsrs/metadata.json is the
+    // operator's, and its scan_id would leak between tests.
+    let md = format!(
+        "/tmp/bsrs-cli-it-{}-{}-md.json",
+        std::process::id(),
+        rand_id()
+    );
+    let mut m = spawn_manager_md(&md, extra_args, envs);
+    m.metadata = Some(md);
+    m
+}
+
+/// A manager keeping `RE.md` in `metadata`, which it leaves in place.
+#[allow(clippy::zombie_processes)]
+fn spawn_manager_md(metadata: &str, extra_args: &[&str], envs: &[(&str, &str)]) -> Manager {
     // The returned `Manager`'s Drop kills + waits the child, so this
     // does not actually leak. The lint can't see across struct boundaries.
     let id = rand_id();
@@ -82,6 +101,8 @@ fn spawn_manager_with(extra_args: &[&str], envs: &[(&str, &str)]) -> Manager {
             &documents,
             "--checkpoints",
             &checkpoints,
+            "--metadata",
+            metadata,
             "--soft-detectors",
             "1",
             "--soft-motors",
@@ -103,6 +124,7 @@ fn spawn_manager_with(extra_args: &[&str], envs: &[(&str, &str)]) -> Manager {
                 child,
                 control,
                 checkpoints,
+                metadata: None,
             };
         }
         sleep(Duration::from_millis(20));
@@ -292,6 +314,37 @@ fn full_count_e2e_through_cli() {
         sleep(Duration::from_millis(100));
     }
     assert!(done, "queue did not finish via CLI");
+}
+
+/// A restarted daemon numbers its next run after its last one: RE.md, the
+/// scan_id in it included, comes back from `--metadata`.
+#[test]
+fn a_restarted_manager_numbers_its_run_after_the_last() {
+    let dir = tempfile::tempdir().unwrap();
+    let md = dir.path().join("metadata.json");
+    for expected in [1, 2] {
+        let m = spawn_manager_md(md.to_str().unwrap(), &[], &[]);
+        let (_, _, c) = run_client(&m.control, &["environment", "open"]);
+        assert_eq!(c, 0);
+        let (_, _, c) = run_client(&m.control, &["queue", "add", "count", "det1", "1"]);
+        assert_eq!(c, 0);
+        let (_, _, c) = run_client(&m.control, &["queue", "start"]);
+        assert_eq!(c, 0);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let (out, _, _) = run_client(&m.control, &["status"]);
+            if out.contains("\"plans_run\": 1") && out.contains("\"manager_state\": \"idle\"") {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the run did not finish: {out}");
+            sleep(Duration::from_millis(100));
+        }
+        let (out, _, c) = run_client(&m.control, &["re", "metadata"]);
+        assert_eq!(c, 0);
+        let reply: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(reply["re_metadata"]["scan_id"], expected, "{out}");
+        drop(m); // the daemon is killed; the next pass starts a new one
+    }
 }
 
 #[test]
@@ -540,6 +593,8 @@ fn checkpoint_hook_records_on_run() {
         id
     );
     let _ = std::fs::remove_file(&ckpt_path);
+    let md_dir = tempfile::tempdir().unwrap();
+    let md_path = md_dir.path().join("metadata.json").display().to_string();
 
     let control = format!(
         "ipc:///tmp/bsrs-cli-it-{}-{}-c.sock",
@@ -564,6 +619,8 @@ fn checkpoint_hook_records_on_run() {
             "1",
             "--checkpoints",
             &ckpt_path,
+            "--metadata",
+            &md_path,
         ])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

@@ -1698,7 +1698,9 @@ fn re_metadata(
     if let Some(md_in) = params.get("metadata").and_then(|v| v.as_object()) {
         let merged: std::collections::HashMap<String, Value> =
             md_in.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-        re.md_replace(merged);
+        if let Err(e) = re.md_replace(merged) {
+            return err(e.to_string());
+        }
     }
     json!({
         "success": true,

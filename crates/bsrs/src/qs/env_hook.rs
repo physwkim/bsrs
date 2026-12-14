@@ -14,6 +14,7 @@
 //! [`crate::engine::CheckpointHook`] is the same idea for the one hook
 //! the engine itself owns; this is the general form.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -37,4 +38,16 @@ pub trait EnvironmentHook: Send + Sync {
     /// the engine slot because the open holds that slot's lock across
     /// this call: a hook that locks the slot deadlocks the daemon.
     async fn environment_opened(&self, re: &Arc<RunEngine>) -> Result<()>;
+}
+
+/// Keeps every environment's `RE.md` in one file, so `scan_id` outlives
+/// `environment_close` and a daemon restart: bluesky's
+/// `RE.md = PersistentDict(...)` in a startup profile.
+pub struct PersistMetadata(pub PathBuf);
+
+#[async_trait]
+impl EnvironmentHook for PersistMetadata {
+    async fn environment_opened(&self, re: &Arc<RunEngine>) -> Result<()> {
+        re.persist_md(self.0.clone())
+    }
 }

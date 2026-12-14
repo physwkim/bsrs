@@ -106,8 +106,9 @@ async fn state_idle_after_construction() {
 async fn md_persistent_appears_in_runstart() {
     let sink = Arc::new(CapturingSink::new());
     let re = RunEngine::new(vec![sink.clone() as Arc<dyn DocumentSink>]);
-    re.md_set("operator", Value::String("alice".into()));
-    re.md_set("beamline", Value::String("BL-7".into()));
+    re.md_set("operator", Value::String("alice".into()))
+        .unwrap();
+    re.md_set("beamline", Value::String("BL-7".into())).unwrap();
 
     re.run_async(one_count_plan()).await.unwrap();
 
@@ -174,6 +175,74 @@ async fn a_later_runs_start_names_its_own_scan_id_once() {
     assert_eq!(read["scan_id"], 2, "{json}");
 }
 
+fn start_scan_ids(docs: &[Document]) -> Vec<Option<u64>> {
+    docs.iter()
+        .filter_map(|d| match d {
+            Document::Start(s) => Some(s.scan_id),
+            _ => None,
+        })
+        .collect()
+}
+
+/// An engine over the same RE.md file as one before it, as after a daemon
+/// restart, numbers its first run after the earlier engine's last.
+#[tokio::test]
+async fn a_restarted_engine_numbers_its_run_after_the_last() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("metadata.json");
+
+    let sink = Arc::new(CapturingSink::new());
+    let re = RunEngine::new(vec![sink.clone() as Arc<dyn DocumentSink>]);
+    re.persist_md(&path).unwrap();
+    re.run_async(one_count_plan()).await.unwrap();
+    re.run_async(one_count_plan()).await.unwrap();
+    assert_eq!(start_scan_ids(&sink.snapshot().await), [Some(1), Some(2)]);
+    drop(re);
+
+    let sink = Arc::new(CapturingSink::new());
+    let re = RunEngine::new(vec![sink.clone() as Arc<dyn DocumentSink>]);
+    re.persist_md(&path).unwrap();
+    re.run_async(one_count_plan()).await.unwrap();
+    assert_eq!(start_scan_ids(&sink.snapshot().await), [Some(3)]);
+}
+
+/// RE.md's scan_id is the only count of runs: setting it, as bluesky's
+/// `RE.md["scan_id"] = 41`, numbers the next run 42.
+#[tokio::test]
+async fn a_scan_id_set_in_md_numbers_the_next_run() {
+    let sink = Arc::new(CapturingSink::new());
+    let re = RunEngine::new(vec![sink.clone() as Arc<dyn DocumentSink>]);
+    re.run_async(one_count_plan()).await.unwrap();
+    re.md_set("scan_id", Value::from(41)).unwrap();
+    re.run_async(one_count_plan()).await.unwrap();
+    assert_eq!(start_scan_ids(&sink.snapshot().await), [Some(1), Some(42)]);
+}
+
+/// A scan_id the file cannot take opens no run: no start document goes out,
+/// and RE.md keeps what it had.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_scan_id_the_file_cannot_take_opens_no_run() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let sink = Arc::new(CapturingSink::new());
+    let re = RunEngine::new(vec![sink.clone() as Arc<dyn DocumentSink>]);
+    re.persist_md(dir.path().join("metadata.json")).unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+    if std::fs::File::create(dir.path().join("probe")).is_ok() {
+        return; // root writes anyway: nothing to observe
+    }
+
+    let ran = re.run_async(one_count_plan()).await;
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let ran = ran.unwrap();
+    assert_eq!(ran.exit_status, "fail", "{ran:?}");
+    assert!(ran.reason.contains("metadata.json"), "{ran:?}");
+    assert!(start_scan_ids(&sink.snapshot().await).is_empty());
+    assert!(re.md().is_empty(), "{:?}", re.md());
+}
+
 #[tokio::test]
 async fn scan_id_written_back_to_md_lets_custom_source_continue_sequence() {
     // ENG-14: a custom scan_id_source that reads md["scan_id"] and adds 1 must
@@ -221,7 +290,7 @@ async fn md_validator_rejects_run() {
             Ok(())
         }
     })));
-    re.md_set("forbidden", Value::Bool(true));
+    re.md_set("forbidden", Value::Bool(true)).unwrap();
 
     let result = re.run_async(one_count_plan()).await.unwrap();
     assert_eq!(

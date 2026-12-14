@@ -69,6 +69,7 @@ fn base_keywords() -> Vec<&'static str> {
         "RE:md_set",
         "RE:md_remove",
         "RE:md_replace",
+        "RE:persist_md",
         "RE:is_paused",
         "RE:current_run_uid",
         "RE:set_loop_timeout",

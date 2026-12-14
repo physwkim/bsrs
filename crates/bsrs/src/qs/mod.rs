@@ -107,7 +107,7 @@ mod tasks;
 mod transport;
 
 pub use curve::{curve_supported, generate_zmq_keys};
-pub use env_hook::EnvironmentHook;
+pub use env_hook::{EnvironmentHook, PersistMetadata};
 pub use lua_eval::LuaEvaluator;
 pub use methods::QsRequest;
 pub use permissions::{MethodClass, Permissions};

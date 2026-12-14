@@ -672,16 +672,21 @@ impl UserData for LuaRunEngine {
         });
         methods.add_method("md_set", |_, this, (k, v): (String, LuaValue)| {
             let json = lua_value_to_json(&v).map_err(mlua::Error::external)?;
-            this.re.md_set(k, json);
-            Ok(())
+            this.re.md_set(k, json).map_err(mlua::Error::external)
         });
         methods.add_method("md_remove", |_, this, k: String| {
-            this.re.md_remove(&k);
-            Ok(())
+            this.re.md_remove(&k).map_err(mlua::Error::external)
         });
         methods.add_method("md_replace", |_, this, t: mlua::Table| {
-            this.re.md_replace(lua_table_to_json_map(&t)?);
-            Ok(())
+            this.re
+                .md_replace(lua_table_to_json_map(&t)?)
+                .map_err(mlua::Error::external)
+        });
+        // persist_md(path): RE.md lives in that file from now on, so a
+        // profile keeps scan_id across restarts as bluesky's
+        // `RE.md = PersistentDict(...)` does.
+        methods.add_method("persist_md", |_, this, path: String| {
+            this.re.persist_md(path).map_err(mlua::Error::external)
         });
         methods.add_method("is_paused", |_, this, ()| Ok(this.re.is_paused()));
         methods.add_method("current_run_uid", |_, this, ()| {

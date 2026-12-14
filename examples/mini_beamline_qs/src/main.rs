@@ -48,9 +48,10 @@ mod table;
 use std::sync::Arc;
 
 use bsrs::core::msg::{LocatableObj, MovableObj, ReadableObj};
+use bsrs::engine::md_file::default_path as default_md_path;
 use bsrs::host::checkpoint_store::{default_path as default_ckpt_path, JsonlCheckpointStore};
 use bsrs::host::manager_lua::ManagerLuaState;
-use bsrs::qs::{Registry, Server};
+use bsrs::qs::{PersistMetadata, Registry, Server};
 use clap::Parser;
 use tokio::sync::Mutex as TMutex;
 
@@ -72,6 +73,11 @@ struct Args {
     /// `~/.bsrs/checkpoints.jsonl`.
     #[arg(long)]
     checkpoints: Option<std::path::PathBuf>,
+
+    /// File every environment keeps `RE.md` in, so `scan_id` carries on
+    /// across restarts. Defaults to `~/.bsrs/metadata.json`.
+    #[arg(long)]
+    metadata: Option<std::path::PathBuf>,
 }
 
 fn main() {
@@ -197,6 +203,9 @@ async fn run(args: Args) -> i32 {
         .engine_slot(engine_slot)
         .lua_evaluator(evaluator)
         .checkpoint_hook(ckpt_hook)
+        .environment_hook(Arc::new(PersistMetadata(
+            args.metadata.clone().unwrap_or_else(default_md_path),
+        )))
         .build()
     {
         Ok(s) => s,

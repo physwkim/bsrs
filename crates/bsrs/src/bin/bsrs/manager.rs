@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use bsrs::backends::soft::{SoftDetector, SoftMotor};
 use bsrs::core::msg::ReadableObj;
-use bsrs::qs::{Registry, Server};
+use bsrs::engine::md_file::default_path as default_md_path;
+use bsrs::qs::{PersistMetadata, Registry, Server};
 use clap::Args;
 use tokio::sync::Mutex as TMutex;
 
@@ -65,6 +66,12 @@ pub struct ManagerArgs {
     /// Default: `~/.bsrs/checkpoints.jsonl`.
     #[arg(long)]
     checkpoints: Option<std::path::PathBuf>,
+
+    /// File every environment keeps `RE.md` in, so `scan_id` carries on
+    /// across environment reopens and daemon restarts.
+    /// Default: `~/.bsrs/metadata.json`.
+    #[arg(long)]
+    metadata: Option<std::path::PathBuf>,
 
     /// Register a CA-backed motor. Repeatable. Format:
     /// `name=val_pv,rbv_pv` — e.g.
@@ -218,7 +225,10 @@ pub async fn run(args: ManagerArgs) -> i32 {
         .registry(reg)
         .engine_slot(engine_slot)
         .lua_evaluator(evaluator)
-        .checkpoint_hook(ckpt_hook);
+        .checkpoint_hook(ckpt_hook)
+        .environment_hook(Arc::new(PersistMetadata(
+            args.metadata.clone().unwrap_or_else(default_md_path),
+        )));
     if let Some(addr) = &args.metrics {
         sb = sb.metrics_address(addr);
     }

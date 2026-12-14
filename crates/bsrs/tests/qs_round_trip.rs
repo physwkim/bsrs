@@ -3134,7 +3134,7 @@ impl bsrs::qs::EnvironmentHook for MarkingHook {
             [("opened_by_hook".to_string(), json!(n))]
                 .into_iter()
                 .collect(),
-        );
+        )?;
         Ok(())
     }
 }

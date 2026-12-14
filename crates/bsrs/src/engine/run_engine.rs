@@ -113,7 +113,8 @@ pub type MdNormalizer =
 
 /// `scan_id_source` hook signature. Called on each `OpenRun` (when no
 /// `scan_id` is supplied via the Msg) with the persistent `RE.md` to produce
-/// the next scan id. Mirrors bluesky's `scan_id_source(md) -> int`.
+/// the next scan id. Mirrors bluesky's `scan_id_source(md) -> int`; without
+/// one, the next id is `RE.md["scan_id"] + 1`, as bluesky's default.
 pub type ScanIdSource = Arc<dyn Fn(&HashMap<String, Value>) -> Result<u64> + Send + Sync + 'static>;
 
 /// Plan-wrapper signature. Each registered preprocessor is applied to
@@ -401,12 +402,9 @@ pub struct RunEngine {
     sub_counter: AtomicU64,
     state: Mutex<EngineState>,
     /// Persistent metadata, merged into every `OpenRun`. Mirrors
-    /// `bluesky.run_engine.RunEngine.md`.
-    md: StdMutex<HashMap<String, Value>>,
-    /// Auto-incrementing scan_id, bumped when a run does not supply one.
-    /// Bluesky stores this inside `md["scan_id"]`; bsrs mirrors that
-    /// behavior — every successful `OpenRun` sets `md["scan_id"] = id+1`.
-    scan_id: AtomicU64,
+    /// `bluesky.run_engine.RunEngine.md`; its `scan_id` is the last run's,
+    /// and nothing else counts runs.
+    md: StdMutex<Md>,
     /// Dynamic Document subscribers. Inserted/removed via
     /// `subscribe` / `unsubscribe`. Wrapped in `Arc` so spawned tasks
     /// (monitor pumps) can re-read the live list on each tick.
@@ -457,6 +455,28 @@ pub struct RunEngine {
     /// appends a JSONL line so a post-restart audit can answer
     /// "where was the engine at last shutdown?".
     checkpoint_hook: StdMutex<Option<CheckpointHook>>,
+}
+
+/// `RE.md` and the file it is kept in, once [`RunEngine::persist_md`] names
+/// one.
+#[derive(Default)]
+struct Md {
+    map: HashMap<String, Value>,
+    file: Option<super::MdFile>,
+}
+
+impl Md {
+    /// Apply `edit`, saving the result first: the map never holds a value
+    /// its file failed to take, so a failed save leaves both unchanged.
+    fn change(&mut self, edit: impl FnOnce(&mut HashMap<String, Value>)) -> Result<()> {
+        let mut next = self.map.clone();
+        edit(&mut next);
+        if let Some(file) = &self.file {
+            file.save(&next)?;
+        }
+        self.map = next;
+        Ok(())
+    }
 }
 
 #[derive(Default)]
@@ -791,8 +811,7 @@ impl RunEngine {
             suspender_count: AtomicU64::new(0),
             sub_counter: AtomicU64::new(0),
             state: Mutex::new(EngineState::default()),
-            md: StdMutex::new(HashMap::new()),
-            scan_id: AtomicU64::new(0),
+            md: StdMutex::new(Md::default()),
             subscribers: Arc::new(StdMutex::new(Vec::new())),
             commands: StdMutex::new(HashMap::new()),
             md_validator: StdMutex::new(None),
@@ -1059,22 +1078,40 @@ impl RunEngine {
 
     /// Read the persistent metadata dict (`bluesky.RE.md`). Cheap clone.
     pub fn md(&self) -> HashMap<String, Value> {
-        self.md.lock().unwrap().clone()
+        self.md.lock().unwrap().map.clone()
+    }
+
+    /// Keep `RE.md` in the file at `path` from now on: bluesky's
+    /// `RE.md = PersistentDict(directory)`. `RE.md` becomes what the file
+    /// holds (empty if there is none), and every later change, the
+    /// `scan_id` each run takes included, reaches the file before `RE.md`.
+    pub fn persist_md(&self, path: impl Into<std::path::PathBuf>) -> Result<()> {
+        let file = super::MdFile::new(path);
+        let map = file.load()?;
+        *self.md.lock().unwrap() = Md {
+            map,
+            file: Some(file),
+        };
+        Ok(())
     }
 
     /// Set a single metadata key.
-    pub fn md_set(&self, key: impl Into<String>, value: Value) {
-        self.md.lock().unwrap().insert(key.into(), value);
+    pub fn md_set(&self, key: impl Into<String>, value: Value) -> Result<()> {
+        self.md.lock().unwrap().change(|m| {
+            m.insert(key.into(), value);
+        })
     }
 
     /// Remove a metadata key.
-    pub fn md_remove(&self, key: &str) {
-        self.md.lock().unwrap().remove(key);
+    pub fn md_remove(&self, key: &str) -> Result<()> {
+        self.md.lock().unwrap().change(|m| {
+            m.remove(key);
+        })
     }
 
     /// Replace the entire metadata dict (use with care).
-    pub fn md_replace(&self, md: HashMap<String, Value>) {
-        *self.md.lock().unwrap() = md;
+    pub fn md_replace(&self, md: HashMap<String, Value>) -> Result<()> {
+        self.md.lock().unwrap().change(|m| *m = md)
     }
 
     /// Subscribe a Document callback for *every* document type. Returns a
@@ -3182,29 +3219,26 @@ impl RunEngine {
         }
         // Resolve scan_id into the persistent md before the layers are
         // combined, as bluesky does (run_engine.py:1855): caller-supplied via
-        // Msg wins; else scan_id_source(RE.md) if installed; else the counter.
-        // The persistent layer then carries the new value, so the document
-        // names it unless a per-run or per-call layer names its own.
+        // Msg wins; else scan_id_source(RE.md) if installed; else
+        // RE.md["scan_id"] + 1. The persistent layer then carries the new
+        // value, so the document names it unless a per-run or per-call layer
+        // names its own.
         let scan_id = match meta.scan_id {
-            Some(s) => {
-                self.scan_id.store(s, Ordering::SeqCst);
-                s
-            }
+            Some(s) => s,
             None => {
-                let src = self.scan_id_source.lock().unwrap().clone();
-                match src {
-                    Some(s) => {
-                        let md = self.md.lock().unwrap().clone();
-                        s(&md)?
-                    }
-                    None => self.scan_id.fetch_add(1, Ordering::SeqCst) + 1,
+                let md = self.md();
+                match self.scan_id_source.lock().unwrap().clone() {
+                    Some(s) => s(&md)?,
+                    None => match md.get("scan_id") {
+                        None => 1,
+                        Some(v) => v.as_u64().map(|n| n + 1).ok_or_else(|| {
+                            BsrsError::Plan(format!("RE.md scan_id {v} is not a count"))
+                        })?,
+                    },
                 }
             }
         };
-        self.md
-            .lock()
-            .unwrap()
-            .insert("scan_id".into(), Value::from(scan_id));
+        self.md_set("scan_id", Value::from(scan_id))?;
         // Combine metadata in order of *decreasing* precedence, mirroring
         // bluesky's ChainMap (run_engine.py:1861-1870):
         //   per-call (run_async_with) > per-run (OpenRun extra)
@@ -3212,18 +3246,19 @@ impl RunEngine {
         // Build bottom-up — insert the lowest-precedence source first so the
         // highest-precedence source (per-call) is written last and wins.
         let mut merged: HashMap<String, Value> = {
-            let mut m = self.md.lock().unwrap().clone(); // persistent (lowest)
-                                                         // Computed plan_name overrides persistent but is overridden by the
-                                                         // per-run / per-call layers below. bluesky places its computed
-                                                         // {plan_type, plan_name} above self.md and below msg.kwargs and
-                                                         // _metadata_per_call, so this is an `insert` (overwrite persistent),
-                                                         // not the previous `or_insert` (which left it lowest-precedence).
-                                                         // plan_type: bluesky computes `type(self._plan).__name__`, which is
-                                                         // "generator" for every generator-function plan. bsrs plans are lazy
-                                                         // `Msg` streams — generators — so the faithful value is the constant
-                                                         // "generator"; a plan or caller that wants a different plan_type sets
-                                                         // it via the OpenRun `extra` or per-call md, both inserted after this
-                                                         // and thus higher precedence.
+            // Persistent (lowest).
+            let mut m = self.md();
+            // Computed plan_name overrides persistent but is overridden by the
+            // per-run / per-call layers below. bluesky places its computed
+            // {plan_type, plan_name} above self.md and below msg.kwargs and
+            // _metadata_per_call, so this is an `insert` (overwrite persistent),
+            // not the previous `or_insert` (which left it lowest-precedence).
+            // plan_type: bluesky computes `type(self._plan).__name__`, which is
+            // "generator" for every generator-function plan. bsrs plans are lazy
+            // `Msg` streams — generators — so the faithful value is the constant
+            // "generator"; a plan or caller that wants a different plan_type sets
+            // it via the OpenRun `extra` or per-call md, both inserted after this
+            // and thus higher precedence.
             m.insert("plan_type".into(), Value::String("generator".into()));
             if let Some(ref pn) = meta.plan_name {
                 m.insert("plan_name".into(), Value::String(pn.clone()));

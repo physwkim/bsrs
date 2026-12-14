@@ -45,10 +45,11 @@ use bsrs::backends::soft::{SoftDetector, SoftMotor};
 use bsrs::callbacks::ZmqDocumentSink;
 use bsrs::core::msg::ReadableObj;
 use bsrs::core::runtime::bsrs_runtime;
+use bsrs::engine::md_file::default_path as default_md_path;
 use bsrs::engine::{DocumentSink, RunEngine};
 use bsrs::host::checkpoint_store::{default_path as default_ckpt_path, JsonlCheckpointStore};
 use bsrs::host::manager_lua::{build_shared_lua, ManagerLuaState};
-use bsrs::qs::{EState, Registry, Server};
+use bsrs::qs::{EState, PersistMetadata, Registry, Server};
 use clap::Args;
 use tokio::sync::Mutex as TMutex;
 
@@ -86,6 +87,11 @@ pub struct ConsoleArgs {
     /// Optional checkpoint JSONL path (default `~/.bsrs/checkpoints.jsonl`).
     #[arg(long)]
     checkpoints: Option<PathBuf>,
+
+    /// File `RE.md` is kept in, so `scan_id` carries on across restarts
+    /// (default `~/.bsrs/metadata.json`).
+    #[arg(long)]
+    metadata: Option<PathBuf>,
 
     /// Optional Lua file executed before the prompt opens (a `~/.bsrsrc.lua`).
     #[arg(long)]
@@ -148,6 +154,13 @@ pub fn run(args: ConsoleArgs) -> i32 {
     let ckpt_path = args.checkpoints.clone().unwrap_or_else(default_ckpt_path);
     let ckpt_store = Arc::new(JsonlCheckpointStore::new(ckpt_path.clone()));
     re.set_checkpoint_hook(ckpt_store.into_hook());
+    // RE.md on disk: the hook covers an environment a client reopens, and
+    // the pre-opened engine, which the server never hooks, is given it here.
+    let md_path = args.metadata.clone().unwrap_or_else(default_md_path);
+    if let Err(e) = re.persist_md(md_path.clone()) {
+        eprintln!("bsrs console: {e}");
+        return 2;
+    }
 
     // 3. Pre-seed the shared engine slot. The server and the daemon-side Lua
     //    bridge both read this slot, so remote lua_eval resolves the same engine.
@@ -164,7 +177,8 @@ pub fn run(args: ConsoleArgs) -> i32 {
         .without_document_socket()
         .registry(registry.clone())
         .engine_slot(engine_slot.clone())
-        .lua_evaluator(evaluator);
+        .lua_evaluator(evaluator)
+        .environment_hook(Arc::new(PersistMetadata(md_path)));
     if let Some(path) = &args.permissions {
         sb = sb.permissions_path(path.clone());
     }
