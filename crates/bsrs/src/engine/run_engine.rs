@@ -112,8 +112,8 @@ pub type MdNormalizer =
     Arc<dyn Fn(HashMap<String, Value>) -> Result<HashMap<String, Value>> + Send + Sync + 'static>;
 
 /// `scan_id_source` hook signature. Called on each `OpenRun` (when no
-/// `scan_id` is supplied via the Msg) to produce the next scan id.
-/// Mirrors bluesky's `scan_id_source(md) -> int`.
+/// `scan_id` is supplied via the Msg) with the persistent `RE.md` to produce
+/// the next scan id. Mirrors bluesky's `scan_id_source(md) -> int`.
 pub type ScanIdSource = Arc<dyn Fn(&HashMap<String, Value>) -> Result<u64> + Send + Sync + 'static>;
 
 /// Plan-wrapper signature. Each registered preprocessor is applied to
@@ -3180,6 +3180,31 @@ impl RunEngine {
                 "OpenRun while a previous run is still open".into(),
             ));
         }
+        // Resolve scan_id into the persistent md before the layers are
+        // combined, as bluesky does (run_engine.py:1855): caller-supplied via
+        // Msg wins; else scan_id_source(RE.md) if installed; else the counter.
+        // The persistent layer then carries the new value, so the document
+        // names it unless a per-run or per-call layer names its own.
+        let scan_id = match meta.scan_id {
+            Some(s) => {
+                self.scan_id.store(s, Ordering::SeqCst);
+                s
+            }
+            None => {
+                let src = self.scan_id_source.lock().unwrap().clone();
+                match src {
+                    Some(s) => {
+                        let md = self.md.lock().unwrap().clone();
+                        s(&md)?
+                    }
+                    None => self.scan_id.fetch_add(1, Ordering::SeqCst) + 1,
+                }
+            }
+        };
+        self.md
+            .lock()
+            .unwrap()
+            .insert("scan_id".into(), Value::from(scan_id));
         // Combine metadata in order of *decreasing* precedence, mirroring
         // bluesky's ChainMap (run_engine.py:1861-1870):
         //   per-call (run_async_with) > per-run (OpenRun extra)
@@ -3217,36 +3242,6 @@ impl RunEngine {
             }
             m
         };
-        // Resolve scan_id: caller-supplied via Msg wins; else
-        // scan_id_source if installed; else auto-increment counter.
-        let scan_id = match meta.scan_id {
-            Some(s) => {
-                self.scan_id.store(s, Ordering::SeqCst);
-                Some(s)
-            }
-            None => {
-                let src = self.scan_id_source.lock().unwrap().clone();
-                match src {
-                    Some(s) => Some(s(&merged)?),
-                    None => Some(self.scan_id.fetch_add(1, Ordering::SeqCst) + 1),
-                }
-            }
-        };
-        if let Some(scan_id) = scan_id {
-            merged
-                .entry("scan_id".into())
-                .or_insert(Value::from(scan_id));
-            // Persist the resolved scan_id back into RE.md so a custom
-            // `scan_id_source` reading `md["scan_id"]` sees the last-used value
-            // on the next run, and external persisters of RE.md observe the
-            // current counter (bluesky `run_engine.py:1855`:
-            // `self.md["scan_id"] = scan_id_source(self.md)`).
-            self.md
-                .lock()
-                .unwrap()
-                .insert("scan_id".into(), Value::from(scan_id));
-        }
-        let mut start_doc = RunBundle::start(scan_id, None);
         // Validator hook.
         if let Some(v) = self.md_validator.lock().unwrap().clone() {
             v(&merged)?;
@@ -3255,9 +3250,14 @@ impl RunEngine {
         if let Some(n) = self.md_normalizer.lock().unwrap().clone() {
             merged = n(merged)?;
         }
-        for (k, v) in merged {
-            start_doc.extra.insert(k, v);
+        // The md is final. Its scan_id moves into the typed field: `extra` is
+        // flattened beside it, so a copy left there serialises the key twice.
+        let typed = merged.get("scan_id").and_then(Value::as_u64);
+        if typed.is_some() {
+            merged.remove("scan_id");
         }
+        let mut start_doc = RunBundle::start(typed, None);
+        start_doc.extra.extend(merged);
         let bundle = Arc::new(RunBundle::open(&start_doc));
         let uid = start_doc.uid.clone();
         self.broadcast(&Document::Start(start_doc)).await?;

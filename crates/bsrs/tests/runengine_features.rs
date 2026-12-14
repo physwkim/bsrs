@@ -149,6 +149,31 @@ async fn scan_id_auto_increments() {
     assert!(starts[1] < starts[2]);
 }
 
+/// The second run's start document names `scan_id` once, with its own value:
+/// the first run's id, written back to RE.md, must not ride along in `extra`.
+#[tokio::test]
+async fn a_later_runs_start_names_its_own_scan_id_once() {
+    let sink = Arc::new(CapturingSink::new());
+    let re = RunEngine::new(vec![sink.clone() as Arc<dyn DocumentSink>]);
+
+    re.run_async(one_count_plan()).await.unwrap();
+    re.run_async(one_count_plan()).await.unwrap();
+
+    let docs = sink.snapshot().await;
+    let second = docs
+        .iter()
+        .filter_map(|d| match d {
+            Document::Start(s) => Some(s),
+            _ => None,
+        })
+        .nth(1)
+        .expect("a second start");
+    let json = serde_json::to_string(second).unwrap();
+    assert_eq!(json.matches("\"scan_id\"").count(), 1, "{json}");
+    let read: Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(read["scan_id"], 2, "{json}");
+}
+
 #[tokio::test]
 async fn scan_id_written_back_to_md_lets_custom_source_continue_sequence() {
     // ENG-14: a custom scan_id_source that reads md["scan_id"] and adds 1 must
