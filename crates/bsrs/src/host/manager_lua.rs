@@ -30,12 +30,14 @@
 //!   `success`. Verified by
 //!   `re_abort_cancels_in_flight_lua_eval_plan` in
 //!   `crates/bsrs/tests/cli_round_trip.rs`.
-//! - **Pure Lua loops** (`while true do ... end` with no Msg yields):
-//!   not abortable from the daemon side. The blocking thread is
-//!   stuck in mlua. Restart the daemon to recover. Future work could
-//!   wire `mlua::HookTriggers` against an atomic abort flag, but that
-//!   adds latency to every Lua instruction and is deferred.
+//! - **Lua code** (`while true do ... end`): the `kernel_interrupt`
+//!   JSON-RPC. A hook checked every [`INTERRUPT_CHECK`] instructions
+//!   raises [`INTERRUPTED`] in the eval running when it was asked, so
+//!   the task fails with that error. Code blocked in a Rust call (a
+//!   plan run by `RE:run`, a motor move) sees it only once the call
+//!   returns.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use crate::engine::RunEngine;
@@ -60,6 +62,57 @@ pub struct ManagerLuaState {
     engine_slot: Arc<TMutex<Option<Arc<RunEngine>>>>,
     /// Read-only registry view; devices published as Lua globals.
     registry: Arc<Registry>,
+    interrupt: Arc<Interrupt>,
+}
+
+/// How often, in Lua instructions, the interpreter checks for an interrupt.
+pub const INTERRUPT_CHECK: u32 = 10_000;
+
+/// The error an interrupted eval ends with.
+pub const INTERRUPTED: &str = "interrupted by kernel_interrupt";
+
+/// Which eval holds the interpreter and which one was interrupted, by
+/// generation: an interrupt reaches only the eval running when it was asked,
+/// as a later one has another generation.
+#[derive(Default)]
+struct Interrupt {
+    next: AtomicU64,
+    /// The running eval's generation; 0 while none runs.
+    running: AtomicU64,
+    interrupted: AtomicU64,
+}
+
+impl Interrupt {
+    /// Mark an eval running until the guard drops. Called holding the
+    /// interpreter, so one eval at a time owns `running`.
+    fn enter(self: &Arc<Self>) -> Running {
+        let generation = self.next.fetch_add(1, Ordering::SeqCst) + 1;
+        self.running.store(generation, Ordering::SeqCst);
+        Running(self.clone())
+    }
+
+    fn interrupt(&self) -> bool {
+        let generation = self.running.load(Ordering::SeqCst);
+        if generation == 0 {
+            return false;
+        }
+        self.interrupted.store(generation, Ordering::SeqCst);
+        true
+    }
+
+    fn hit(&self) -> bool {
+        let generation = self.running.load(Ordering::SeqCst);
+        generation != 0 && self.interrupted.load(Ordering::SeqCst) == generation
+    }
+}
+
+/// An eval holding the interpreter.
+struct Running(Arc<Interrupt>);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.0.running.store(0, Ordering::SeqCst);
+    }
 }
 
 impl ManagerLuaState {
@@ -71,11 +124,28 @@ impl ManagerLuaState {
             lua: Arc::new(StdMutex::new(None)),
             engine_slot,
             registry,
+            interrupt: Arc::default(),
         }
     }
 
-    fn build_state(re: Arc<RunEngine>, registry: &Registry) -> mlua::Result<Lua> {
-        build_shared_lua(re, registry)
+    fn build_state(
+        re: Arc<RunEngine>,
+        registry: &Registry,
+        interrupt: Arc<Interrupt>,
+    ) -> mlua::Result<Lua> {
+        let lua = build_shared_lua(re, registry)?;
+        // Global, so coroutines the eval starts check it too.
+        lua.set_global_hook(
+            mlua::HookTriggers::new().every_nth_instruction(INTERRUPT_CHECK),
+            move |_, _| {
+                if interrupt.hit() {
+                    Err(mlua::Error::runtime(INTERRUPTED))
+                } else {
+                    Ok(mlua::VmState::Continue)
+                }
+            },
+        )?;
+        Ok(lua)
     }
 }
 
@@ -166,7 +236,7 @@ impl LuaEvaluator for ManagerLuaState {
                     };
                 }
             };
-            match Self::build_state(re, &self.registry) {
+            match Self::build_state(re, &self.registry, self.interrupt.clone()) {
                 Ok(l) => *lock_recover(&self.lua) = Some(l),
                 Err(e) => {
                     return EvalResult {
@@ -182,9 +252,11 @@ impl LuaEvaluator for ManagerLuaState {
         // call `bsrs_runtime().block_on(...)` (RE:run, motor:set,
         // etc.) which would deadlock if executed on a tokio worker.
         let lua = self.lua.clone();
+        let interrupt = self.interrupt.clone();
         let src = source.to_string();
         tokio::task::spawn_blocking(move || {
             let mut g = lock_recover(&lua);
+            let _running = interrupt.enter();
             let lua_ref = match g.as_mut() {
                 Some(l) => l,
                 None => {
@@ -206,6 +278,14 @@ impl LuaEvaluator for ManagerLuaState {
             return_value: None,
             error: Some(format!("lua_eval task join: {e}")),
         })
+    }
+
+    fn running(&self) -> bool {
+        self.interrupt.running.load(Ordering::SeqCst) != 0
+    }
+
+    fn interrupt(&self) -> bool {
+        self.interrupt.interrupt()
     }
 }
 
@@ -428,6 +508,75 @@ mod tests {
         let r = state.eval("print('ran') or error('boom')").await;
         assert_eq!(r.stdout, "ran", "{r:?}");
         assert!(r.error.as_deref().unwrap().contains("boom"), "{r:?}");
+    }
+
+    async fn running_state() -> Arc<ManagerLuaState> {
+        let (slot, state) = fresh_state();
+        *slot.lock().await = Some(Arc::new(RunEngine::new(vec![])));
+        let state = Arc::new(state);
+        assert!(!state.interrupt(), "nothing runs before the first eval");
+        state
+    }
+
+    /// Spawn `source` and wait until it holds the interpreter.
+    async fn spawn_running(
+        state: &Arc<ManagerLuaState>,
+        source: &'static str,
+    ) -> tokio::task::JoinHandle<EvalResult> {
+        let s = state.clone();
+        let eval = tokio::spawn(async move { s.eval(source).await });
+        for _ in 0..200 {
+            if state.running() {
+                return eval;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("{source:?} never ran");
+    }
+
+    /// A Lua loop ends at an interrupt with its error; the interrupt does
+    /// not outlive it, so the next eval runs.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_interrupt_ends_the_running_loop_and_only_it() {
+        let state = running_state().await;
+        let looping = spawn_running(&state, "print('looping'); while true do end").await;
+        assert!(state.interrupt());
+        let r = looping.await.unwrap();
+        assert_eq!(r.stdout, "looping", "{r:?}");
+        assert!(r.error.as_deref().unwrap().contains(INTERRUPTED), "{r:?}");
+        assert!(!state.running());
+        assert!(!state.interrupt(), "nothing runs between evals");
+        let r = state.eval("1 + 1").await;
+        assert_eq!(r.return_value.as_deref(), Some("2"), "{r:?}");
+    }
+
+    /// A coroutine the eval starts is interrupted with it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_interrupt_reaches_into_the_evals_coroutines() {
+        let state = running_state().await;
+        let looping = spawn_running(
+            &state,
+            "local co = coroutine.wrap(function() while true do end end); co()",
+        )
+        .await;
+        assert!(state.interrupt());
+        let r = looping.await.unwrap();
+        assert!(r.error.as_deref().unwrap().contains(INTERRUPTED), "{r:?}");
+    }
+
+    /// An eval waiting for the interpreter is not the one interrupted.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_interrupt_leaves_a_waiting_eval_alone() {
+        let state = running_state().await;
+        let looping = spawn_running(&state, "while true do end").await;
+        let s = state.clone();
+        let waiting = tokio::spawn(async move { s.eval("1 + 1").await });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(state.interrupt());
+        let r = looping.await.unwrap();
+        assert!(r.error.as_deref().unwrap().contains(INTERRUPTED), "{r:?}");
+        let r = waiting.await.unwrap();
+        assert_eq!(r.return_value.as_deref(), Some("2"), "{r:?}");
     }
 
     // -- #[lua_methods] proc-macro round-trip -------------------------------

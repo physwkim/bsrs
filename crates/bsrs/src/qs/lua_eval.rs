@@ -21,4 +21,13 @@ pub trait LuaEvaluator: Send + Sync {
     /// not panic on bad input — Lua syntax / runtime errors should
     /// surface via `EvalResult.error`.
     async fn eval(&self, source: &str) -> EvalResult;
+
+    /// Whether an eval is running in the interpreter now; one waiting for
+    /// it is not.
+    fn running(&self) -> bool;
+
+    /// Interrupt the eval running now, as ^C interrupts a kernel's cell: it
+    /// ends with an error. An eval waiting for the interpreter is not
+    /// touched. Returns whether one was running.
+    fn interrupt(&self) -> bool;
 }

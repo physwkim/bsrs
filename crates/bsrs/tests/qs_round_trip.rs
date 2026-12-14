@@ -489,12 +489,7 @@ async fn not_implemented_methods_return_defined_error() {
     let shutdown = spawn_server(reg);
     tokio::time::sleep(Duration::from_millis(300)).await;
     let req = req_socket(shutdown.control_endpoint());
-    for m in [
-        "permissions_set",
-        "script_upload",
-        "kernel_interrupt",
-        "manager_kill",
-    ] {
+    for m in ["permissions_set", "script_upload", "manager_kill"] {
         let r = rpc(&req, m, json!({}));
         assert!(
             !r["success"].as_bool().unwrap_or(true),
@@ -1636,6 +1631,14 @@ impl bsrs::qs::LuaEvaluator for MockEval {
             error: None,
         }
     }
+
+    fn running(&self) -> bool {
+        false
+    }
+
+    fn interrupt(&self) -> bool {
+        false
+    }
 }
 
 fn spawn_server_with_eval(reg: Registry, ev: Arc<dyn bsrs::qs::LuaEvaluator>) -> ServerShutdown {
@@ -1774,6 +1777,173 @@ impl bsrs::qs::LuaEvaluator for PanickingEval {
     async fn eval(&self, _source: &str) -> bsrs::qs::EvalResult {
         panic!("synthetic eval panic");
     }
+
+    fn running(&self) -> bool {
+        false
+    }
+
+    fn interrupt(&self) -> bool {
+        false
+    }
+}
+
+// -- kernel_interrupt ---------------------------------------------------------
+
+/// A server whose `lua_eval` runs in the daemon's Lua interpreter.
+#[cfg(feature = "host")]
+fn spawn_lua_server(reg: Registry) -> ServerShutdown {
+    let engine_slot = Arc::new(tokio::sync::Mutex::new(None));
+    let ev = Arc::new(bsrs::host::manager_lua::ManagerLuaState::new(
+        engine_slot.clone(),
+        Arc::new(reg.clone()),
+    ));
+    let server = Server::builder()
+        .control_address("tcp://127.0.0.1:*")
+        .document_address("tcp://127.0.0.1:*")
+        .registry(reg)
+        .engine_slot(engine_slot)
+        .lua_evaluator(ev)
+        .build()
+        .expect("server build");
+    let shutdown = server.shutdown_handle();
+    tokio::spawn(async move {
+        let _ = server.run_async().await;
+    });
+    shutdown
+}
+
+/// Poll until `done` holds of the answer to `method`, for up to 5 s.
+#[cfg(feature = "host")]
+async fn poll(req: &Socket, method: &str, params: Value, done: impl Fn(&Value) -> bool) -> Value {
+    let mut last = Value::Null;
+    for _ in 0..100 {
+        last = rpc(req, method, params.clone());
+        if done(&last) {
+            return last;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("{method} never answered as expected; last: {last}");
+}
+
+#[cfg(feature = "host")]
+async fn open_environment(req: &Socket) {
+    rpc(req, "environment_open", json!({}));
+    poll(req, "status", json!({}), |s| s["manager_state"] == "idle").await;
+}
+
+/// `kernel_interrupt` stops the `lua_eval` running in the interpreter, only
+/// when asked with `interrupt_task`, and only that one.
+#[cfg(feature = "host")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn kernel_interrupt_stops_the_running_lua_eval() {
+    let shutdown = spawn_lua_server(Registry::new());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let req = req_socket(shutdown.control_endpoint());
+    let r = rpc(&req, "kernel_interrupt", json!({"interrupt_task": true}));
+    assert_eq!(r["success"], false, "{r}");
+    assert!(
+        r["msg"]
+            .as_str()
+            .unwrap()
+            .contains("worker environment does not exist"),
+        "{r}"
+    );
+    let r = rpc(&req, "kernel_interrupt", json!({"interrupt_tasks": true}));
+    assert!(
+        r["msg"].as_str().unwrap().contains("unsupported parameter"),
+        "{r}"
+    );
+    open_environment(&req).await;
+    // Nothing runs: an interrupt does nothing, and says so as bluesky does.
+    let r = rpc(&req, "kernel_interrupt", json!({"interrupt_task": true}));
+    assert_eq!(r["success"], true, "{r}");
+
+    let r = rpc(
+        &req,
+        "lua_eval",
+        json!({"source": "print('looping')\nwhile true do end"}),
+    );
+    let uid = r["task_uid"].as_str().expect("task_uid").to_owned();
+    let refused = poll(&req, "kernel_interrupt", json!({}), |r| {
+        r["success"] == false
+    })
+    .await;
+    assert!(
+        refused["msg"]
+            .as_str()
+            .unwrap()
+            .contains("not allowed to interrupt running task"),
+        "{refused}"
+    );
+    let r = rpc(&req, "kernel_interrupt", json!({"interrupt_task": true}));
+    assert_eq!(r["success"], true, "{r}");
+    let r = poll(&req, "task_result", json!({"task_uid": uid}), |r| {
+        r["status"] != "running"
+    })
+    .await;
+    assert_eq!(r["status"], "failed", "{r}");
+    assert_eq!(r["result"]["stdout"], "looping", "{r}");
+    let tb = r["result"]["traceback"].as_str().unwrap();
+    assert!(tb.contains(bsrs::host::manager_lua::INTERRUPTED), "{r}");
+
+    let r = rpc(&req, "lua_eval", json!({"source": "1 + 1"}));
+    let uid = r["task_uid"].as_str().unwrap().to_owned();
+    let r = poll(&req, "task_result", json!({"task_uid": uid}), |r| {
+        r["status"] != "running"
+    })
+    .await;
+    assert_eq!(r["result"]["return_value"], "2", "{r}");
+    shutdown.shutdown();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+}
+
+/// A queue plan is not the interpreter's to interrupt.
+#[cfg(feature = "host")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn kernel_interrupt_refuses_while_a_plan_runs() {
+    use bsrs::core::msg::Msg;
+    use bsrs::core::plan::plan_box;
+    let mut reg = Registry::new();
+    let factory: bsrs::qs::PlanFactory = Arc::new(|_reg, _args| {
+        Ok(plan_box(async_stream::stream! {
+            loop {
+                yield Msg::Sleep(Duration::from_millis(50));
+            }
+        }))
+    });
+    reg.register_plan("long_loop", factory);
+    let shutdown = spawn_lua_server(reg);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let req = req_socket(shutdown.control_endpoint());
+    open_environment(&req).await;
+    rpc(
+        &req,
+        "queue_item_add",
+        json!({"item": {"name": "long_loop", "args": []}}),
+    );
+    rpc(&req, "queue_start", json!({}));
+    poll(&req, "status", json!({}), |s| s["re_state"] == "running").await;
+
+    let r = rpc(&req, "kernel_interrupt", json!({"interrupt_task": true}));
+    assert!(
+        r["msg"]
+            .as_str()
+            .unwrap()
+            .contains("not allowed to interrupt running plan"),
+        "{r}"
+    );
+    let r = rpc(&req, "kernel_interrupt", json!({"interrupt_plan": true}));
+    assert_eq!(r["success"], false, "{r}");
+    assert!(
+        r["msg"].as_str().unwrap().contains("re_pause or re_abort"),
+        "{r}"
+    );
+
+    rpc(&req, "re_abort", json!({}));
+    poll(&req, "status", json!({}), |s| s["manager_state"] == "idle").await;
+    shutdown.shutdown();
+    tokio::time::sleep(Duration::from_millis(300)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

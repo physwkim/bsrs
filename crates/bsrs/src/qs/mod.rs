@@ -62,7 +62,6 @@
 //!
 //! - `permissions_set`
 //! - `script_upload`, `function_execute`
-//! - `kernel_interrupt`
 //! - `manager_stop`, `manager_kill`
 //!
 //! ## Example

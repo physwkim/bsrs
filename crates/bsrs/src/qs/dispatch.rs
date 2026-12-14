@@ -472,10 +472,11 @@ fn dispatch_admitted(
         "function_execute" => {
             function_execute(rt, &req.params, &lua_evaluator, &task_tracker, &state)
         }
+        "kernel_interrupt" => kernel_interrupt(rt, &req.params, &lua_evaluator, &state, &engine),
 
         // -- not-implemented stubs (registered so clients see the method
         //    name but get a defined error). --------------------------------
-        "permissions_set" | "script_upload" | "kernel_interrupt" | "manager_kill" => err(format!(
+        "permissions_set" | "script_upload" | "manager_kill" => err(format!(
             "method '{m}' is registered but not implemented in bsrs-qs \
                  (bluesky-queueserver-only feature)"
         )),
@@ -486,6 +487,52 @@ fn dispatch_admitted(
 }
 
 // -- helpers ----------------------------------------------------------------
+
+/// `kernel_interrupt` (ref: manager.py `_kernel_interrupt_send`): ^C to the
+/// Lua interpreter, which stops the `lua_eval` or `function_execute` eval
+/// running in it. A running eval is interrupted only with
+/// `interrupt_task`, as bluesky-queueserver's foreground task is. A queue
+/// plan is not the interpreter's: `re_pause` / `re_abort` stop it, so the
+/// request is refused while one runs, with `interrupt_plan` or without.
+fn kernel_interrupt(
+    rt: &tokio::runtime::Handle,
+    params: &Value,
+    lua_evaluator: &Option<Arc<dyn LuaEvaluator>>,
+    state: &Arc<StdMutex<EngineState>>,
+    engine: &Arc<Mutex<Option<Arc<RunEngine>>>>,
+) -> Value {
+    const PARAMS: [&str; 3] = ["lock_key", "interrupt_task", "interrupt_plan"];
+    if let Some(bad) = params
+        .as_object()
+        .and_then(|p| p.keys().find(|k| !PARAMS.contains(&k.as_str())))
+    {
+        return err(format!("kernel_interrupt: unsupported parameter {bad:?}"));
+    }
+    let flag = |name: &str| params.get(name).and_then(Value::as_bool).unwrap_or(false);
+    let refused = |why: &str| err(format!("Failed to interrupt the Lua interpreter: {why}"));
+    let Some(ev) = lua_evaluator else {
+        return refused("this bsrs-qs build has no Lua evaluator");
+    };
+    let Some(re) = rt.block_on(engine.lock()).as_ref().map(|re| re.state()) else {
+        return refused("worker environment does not exist");
+    };
+    // The manager stays `ExecutingQueue` while the engine is paused.
+    let plan_running = state.lock().unwrap().state == Some(EState::ExecutingQueue)
+        && re != crate::engine::EngineRunState::Paused;
+    if plan_running {
+        return refused(if flag("interrupt_plan") {
+            "a plan is not interrupted this way; re_pause or re_abort stops it"
+        } else {
+            "not allowed to interrupt running plan"
+        });
+    }
+    if flag("interrupt_task") {
+        ev.interrupt();
+    } else if ev.running() {
+        return refused("not allowed to interrupt running task");
+    }
+    json!({"success": true, "msg": ""})
+}
 
 /// Synthesize a Lua call `name(arg1, arg2, ..., {kwarg1=v1, ...})`.
 /// Positional args from `args` array come first; keyword args from
