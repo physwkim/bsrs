@@ -330,10 +330,7 @@ fn dispatch_admitted(
         }
         "unlock" => lock_release(&state, &req.params),
 
-        // -- bluesky-queueserver wire compat: many clients always
-        //    call these even when the server side does the work
-        //    synchronously. Return a "completed / no-op" shape so
-        //    naive clients don't error.
+        // -- the tasks lua_eval and function_execute start ----------------
         "task_status" => {
             let uid = req
                 .params
@@ -345,7 +342,7 @@ fn dispatch_admitted(
             if let Err(reason) = check_task_access(uid, group, &task_tracker, &permissions) {
                 return err(reason);
             }
-            let status = task_tracker.status(uid).unwrap_or("completed");
+            let status = task_tracker.status(uid).unwrap_or("not_found");
             json!({
                 "success": true,
                 "msg": "",
@@ -362,31 +359,35 @@ fn dispatch_admitted(
             if let Err(reason) = check_task_access(uid, group, &task_tracker, &permissions) {
                 return err(reason);
             }
-            let status = task_tracker.status(uid).unwrap_or("completed");
-            let (success, return_value, traceback) = match task_tracker.result(uid) {
-                Some(r) => (
-                    r.is_success(),
-                    r.return_value.map(Value::String).unwrap_or(Value::Null),
-                    r.error.unwrap_or_default(),
-                ),
-                None => (true, Value::Null, String::new()),
+            // An unknown or evicted task is `not_found` with an empty
+            // result, as bluesky-queueserver answers, never a success.
+            let Some(status) = task_tracker.status(uid) else {
+                return json!({
+                    "success": true,
+                    "msg": "",
+                    "status": "not_found",
+                    "task_uid": uid,
+                    "result": {},
+                });
             };
-            let stdout = task_tracker
-                .result(uid)
-                .map(|r| r.stdout)
-                .unwrap_or_default();
+            let result = match task_tracker.result(uid) {
+                Some(r) => json!({
+                    "success": r.is_success(),
+                    "return_value": r.return_value.map(Value::String).unwrap_or(Value::Null),
+                    "traceback": r.error.unwrap_or_default(),
+                    "stdout": r.stdout,
+                    "msg": "",
+                    "task_uid": uid,
+                }),
+                // Still running: nothing is known of its end.
+                None => json!({ "task_uid": uid }),
+            };
             json!({
                 "success": true,
                 "msg": "",
                 "status": status,
-                "result": {
-                    "return_value": return_value,
-                    "traceback": traceback,
-                    "stdout": stdout,
-                    "msg": "",
-                    "success": success,
-                    "task_uid": uid,
-                },
+                "task_uid": uid,
+                "result": result,
             })
         }
         "lua_eval" => {

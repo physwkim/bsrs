@@ -561,15 +561,20 @@ async fn status_includes_bluesky_fields() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn task_status_returns_completed_for_any_uid() {
+async fn an_unknown_task_is_not_found() {
     let reg = Registry::new();
     let shutdown = spawn_server(reg);
     tokio::time::sleep(Duration::from_millis(300)).await;
     let req = req_socket(shutdown.control_endpoint());
+    // bluesky-queueserver's answer: never a completed, successful task.
     let r = rpc(&req, "task_status", json!({"task_uid": "anything"}));
-    assert_eq!(r["status"], "completed");
+    assert_eq!(r["status"], "not_found", "{r}");
     let r = rpc(&req, "task_result", json!({"task_uid": "anything"}));
-    assert_eq!(r["status"], "completed");
+    assert_eq!(
+        (&r["status"], &r["result"]),
+        (&json!("not_found"), &json!({})),
+        "{r}"
+    );
     let r = rpc(&req, "manager_test", json!({}));
     assert_eq!(r["success"], true);
     let r = rpc(&req, "permissions_get", json!({}));
@@ -1677,6 +1682,13 @@ async fn lua_eval_running_state_visible_during_eval() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     let s = rpc(&req, "task_status", json!({"task_uid": uid}));
     assert_eq!(s["status"], "running", "{s}");
+    // A running task's result says nothing of its end.
+    let r = rpc(&req, "task_result", json!({"task_uid": uid}));
+    assert_eq!(
+        (&r["status"], &r["result"]),
+        (&json!("running"), &json!({ "task_uid": uid })),
+        "{r}"
+    );
 
     let mut completed = false;
     for _ in 0..30 {
