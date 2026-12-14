@@ -431,13 +431,10 @@ pub struct RunEngine {
     loop_timeout: StdMutex<Option<Duration>>,
     /// Optional handler for `Msg::Input`. `None` = inputs fail.
     input_handler: StdMutex<Option<InputHandler>>,
-    /// Per-call metadata supplied via `run_async_with`. Cleared at
-    /// run end. Mirrors bluesky's `_metadata_per_call`.
+    /// Per-call metadata supplied via `run_async_with`. Mirrors bluesky's
+    /// `_metadata_per_call`. Written only by the run holding the engine:
+    /// set once it has claimed it, cleared before it lets go.
     per_call_md: StdMutex<HashMap<String, Value>>,
-    /// Subscription ids staged by `run_async_with` *before*
-    /// `run_async` clears engine state. `run_async` migrates these
-    /// into `state.temp_subscribers` after its reset.
-    staged_temp_subs: StdMutex<Vec<SubscriptionId>>,
     /// Side-channel for the most recently-processed `Msg`'s result.
     /// Producers (Lua coroutine bridge, future async-fn plans) poll
     /// `take_msg_result` between Msg yields.
@@ -824,7 +821,6 @@ impl RunEngine {
             loop_timeout: StdMutex::new(None),
             input_handler: StdMutex::new(None),
             per_call_md: StdMutex::new(HashMap::new()),
-            staged_temp_subs: StdMutex::new(Vec::new()),
             last_msg_result: StdMutex::new(MsgResult::None),
             signal_installed: AtomicBool::new(false),
             record_interruptions: AtomicBool::new(false),
@@ -858,27 +854,16 @@ impl RunEngine {
         std::mem::replace(&mut *self.last_msg_result.lock().unwrap(), MsgResult::None)
     }
 
+    /// Async entry point — drive a plan to completion.
+    pub async fn run_async(&self, plan: Plan) -> Result<RunResult> {
+        self.run_async_with(plan, RunOptions::default()).await
+    }
+
     /// Async entry point with per-call options. Mirrors bluesky's
     /// `RE(plan, subs, **md)`. The supplied `md` is merged into every
     /// `OpenRun` for this run only; the `subs` are installed before
     /// the plan starts and auto-removed at run end.
     pub async fn run_async_with(&self, plan: Plan, opts: RunOptions) -> Result<RunResult> {
-        // Stage per-call md and temp subs before run_async resets state.
-        *self.per_call_md.lock().unwrap() = opts.md;
-        let mut staged_ids = Vec::new();
-        for cb in opts.subs {
-            staged_ids.push(self.subscribe(cb));
-        }
-        // Splice the staged ids into temp_subscribers so the run-end
-        // cleanup removes them. We need an owned guard because
-        // run_async clears state at the top — push *after* its
-        // pre-flight, via a one-shot stash.
-        *self.staged_temp_subs.lock().unwrap() = staged_ids;
-        self.run_async(plan).await
-    }
-
-    /// Async entry point — drive a plan to completion.
-    pub async fn run_async(&self, plan: Plan) -> Result<RunResult> {
         // Enforce the single-plan invariant by construction: at most one plan
         // runs on a RunEngine at a time. `compare_exchange(false → true)` both
         // claims the engine and rejects a *concurrent* `run_async` — e.g. a
@@ -899,6 +884,14 @@ impl RunEngine {
             return Err(BsrsError::State(
                 "a plan is already running on this RunEngine".into(),
             ));
+        }
+        // The options are this run's, so they land only now that it holds
+        // the engine: a rejected caller's md and subs never reach the run in
+        // flight.
+        *self.per_call_md.lock().unwrap() = opts.md;
+        if !opts.subs.is_empty() {
+            let ids: Vec<_> = opts.subs.into_iter().map(|cb| self.subscribe(cb)).collect();
+            self.state.lock().await.temp_subscribers.extend(ids);
         }
         // before_plan hook — fires only once the engine has claimed the run, so
         // it never fires for a rejected concurrent call. `state()` reports
@@ -928,13 +921,6 @@ impl RunEngine {
         // not put a fresh run into the abort/halt path on the very
         // first ctrl-c.
         self.sigint_count.store(0, Ordering::SeqCst);
-        // Migrate any temp subs staged by `run_async_with` into the
-        // engine state register so cleanup picks them up.
-        let staged = std::mem::take(&mut *self.staged_temp_subs.lock().unwrap());
-        if !staged.is_empty() {
-            let mut state = self.state.lock().await;
-            state.temp_subscribers.extend(staged);
-        }
         // Apply registered preprocessors in order — each wraps the
         // plan into a new Plan whose Msgs are filtered/extended.
         let plan = {
@@ -1028,10 +1014,10 @@ impl RunEngine {
         for s in staged {
             let _ = s.unstage_dyn().await;
         }
-        self.ctl.is_running.store(false, Ordering::SeqCst);
-        // Clear per-call md so a subsequent `run_async` (without
-        // `run_async_with`) sees an empty per-call register.
+        // Cleared while this run still holds the engine, so the next run's
+        // md, set once it claims it, is never wiped by this one.
         self.per_call_md.lock().unwrap().clear();
+        self.ctl.is_running.store(false, Ordering::SeqCst);
         if let Some(h) = self.after_plan.lock().unwrap().clone() {
             h();
         }

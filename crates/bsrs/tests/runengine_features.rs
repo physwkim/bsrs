@@ -17,7 +17,7 @@ use bsrs::backends::soft::SoftDetector;
 use bsrs::callbacks::CapturingSink;
 use bsrs::core::msg::{Msg, ReadableObj};
 use bsrs::core::plan::{plan_box, Plan};
-use bsrs::engine::EngineRunState;
+use bsrs::engine::{EngineRunState, RunOptions};
 use bsrs::event_model::{DocFilter, Document};
 use bsrs::prelude::*;
 use serde_json::Value;
@@ -241,6 +241,60 @@ async fn a_scan_id_the_file_cannot_take_opens_no_run() {
     assert!(ran.reason.contains("metadata.json"), "{ran:?}");
     assert!(start_scan_ids(&sink.snapshot().await).is_empty());
     assert!(re.md().is_empty(), "{:?}", re.md());
+}
+
+/// A `run_async_with` refused because a plan is running leaves that plan
+/// alone: its later runs keep its own md, and the refused subs see none of
+/// its documents.
+#[tokio::test]
+async fn a_refused_run_leaves_the_running_plans_md_and_subs_alone() {
+    let sink = Arc::new(CapturingSink::new());
+    let re = Arc::new(RunEngine::new(vec![sink.clone() as Arc<dyn DocumentSink>]));
+    let between = Arc::new(tokio::sync::Notify::new());
+    let (first_closed, mut first_closed_rx) = tokio::sync::mpsc::unbounded_channel();
+    let wait = between.clone();
+    let plan = plan_box(async_stream::stream! {
+        yield Msg::OpenRun(Default::default());
+        yield Msg::CloseRun { exit_status: "success".into(), reason: None };
+        let _ = first_closed.send(());
+        wait.notified().await;
+        yield Msg::OpenRun(Default::default());
+        yield Msg::CloseRun { exit_status: "success".into(), reason: None };
+    });
+    let md = |token: &str| [("gate_token".to_owned(), Value::from(token))].into();
+    let running = {
+        let re = re.clone();
+        let opts = RunOptions {
+            md: md("A"),
+            subs: vec![],
+        };
+        tokio::spawn(async move { re.run_async_with(plan, opts).await })
+    };
+    first_closed_rx.recv().await.unwrap();
+
+    let seen = Arc::new(AtomicU64::new(0));
+    let count = seen.clone();
+    let refused = RunOptions {
+        md: md("B"),
+        subs: vec![Arc::new(move |_: &Document| {
+            count.fetch_add(1, Ordering::SeqCst);
+        })],
+    };
+    assert!(re.run_async_with(one_count_plan(), refused).await.is_err());
+    between.notify_one();
+    running.await.unwrap().unwrap();
+
+    let tokens: Vec<Value> = sink
+        .snapshot()
+        .await
+        .iter()
+        .filter_map(|d| match d {
+            Document::Start(s) => Some(s.extra["gate_token"].clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(tokens, ["A", "A"]);
+    assert_eq!(seen.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
