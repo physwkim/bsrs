@@ -44,19 +44,26 @@ impl QueuedItem {
     /// Build a plan item from the submitted item, allocating a fresh UID.
     ///
     /// Takes the whole submitted item and lifts `args` / `kwargs` / `meta`
-    /// out of it, so the one place that reads a request's item is here.
-    pub fn plan(name: impl Into<String>, item: Value) -> Self {
-        Self {
+    /// out of it, so the one place that reads a request's item is here. A
+    /// `meta` that is not an object is refused: none of it would reach the
+    /// item's runs, which would go out unmarked.
+    pub fn plan(name: impl Into<String>, item: Value) -> Result<Self, String> {
+        let meta = match item.get("meta") {
+            None | Some(Value::Null) => Value::Null,
+            Some(m @ Value::Object(_)) => m.clone(),
+            Some(_) => return Err("item.meta must be an object".into()),
+        };
+        Ok(Self {
             item_uid: Uuid::new_v4().to_string(),
             item_type: "plan".into(),
             name: name.into(),
             args: item.get("args").cloned().unwrap_or_else(|| json!([])),
             kwargs: item.get("kwargs").cloned().unwrap_or_else(|| json!({})),
-            meta: item.get("meta").cloned().unwrap_or(Value::Null),
+            meta,
             user: None,
             user_group: None,
             result: None,
-        }
+        })
     }
 
     /// Build an instruction item (e.g. `queue_stop`), allocating a fresh UID.

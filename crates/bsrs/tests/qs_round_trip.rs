@@ -3877,6 +3877,53 @@ async fn an_items_meta_from_queue_item_add_lands_in_its_runstart() {
     shutdown.shutdown();
 }
 
+/// A plan item whose `meta` is not an object is refused on every path that
+/// takes one, the queue left as it was, rather than queued to run unmarked;
+/// a null `meta` is no meta and is taken.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_item_whose_meta_is_not_an_object_is_refused() {
+    let mut reg = Registry::new();
+    reg.register_readable("det1", SoftDetector::new("det1") as Arc<dyn ReadableObj>);
+    reg.register_plan_count("count");
+    let (shutdown, _sub) = spawn_server_with_documents(reg);
+    let req = req_socket(shutdown.control_endpoint());
+    assert_eq!(rpc(&req, "environment_open", json!({}))["success"], true);
+    let item = |meta: Value| json!({"name": "count", "args": ["det1", 1], "meta": meta});
+    let refused = |r: &Value| {
+        assert_eq!(r["success"], false, "{r}");
+        assert!(r.to_string().contains("item.meta must be an object"), "{r}");
+    };
+
+    refused(&rpc(
+        &req,
+        "queue_item_add",
+        json!({"item": item(json!("tok-1"))}),
+    ));
+    let batch = json!({"items": [item(json!({"gate_token": "tok-1"})), item(json!(["tok-1"]))]});
+    let r = rpc(&req, "queue_item_add_batch", batch);
+    refused(&r);
+    assert_eq!(r["results"][0]["success"], true, "{r}");
+    refused(&r["results"][1]);
+    refused(&rpc(
+        &req,
+        "queue_item_execute",
+        json!({"item": item(json!(7))}),
+    ));
+    assert_eq!(rpc(&req, "queue_get", json!({}))["items"], json!([]));
+
+    let r = rpc(&req, "queue_item_add", json!({"item": item(Value::Null)}));
+    assert_eq!(r["success"], true, "{r}");
+    let uid = r["item"]["item_uid"].clone();
+    let mut update = item(json!(false));
+    update["item_uid"] = uid;
+    refused(&rpc(&req, "queue_item_update", json!({"item": update})));
+    let queue = rpc(&req, "queue_get", json!({}));
+    assert_eq!(queue["items"].as_array().map(Vec::len), Some(1), "{queue}");
+    assert_eq!(queue["items"][0]["meta"], Value::Null, "{queue}");
+    assert_eq!(rpc(&req, "status", json!({}))["manager_state"], "idle");
+    shutdown.shutdown();
+}
+
 /// Every history entry lists the runs its item opened, as bluesky's
 /// `result.run_uids` does: a plan its run's uid, an instruction none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

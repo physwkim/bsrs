@@ -615,8 +615,9 @@ async fn run_plan_item(
     }
     // Forward the queue item's submitter metadata into the run as per-call
     // md (bluesky's `_metadata_per_call`, the highest-precedence merge
-    // layer), so keys the submitter attached land in RunStart. A non-object
-    // `meta` (or JSON null) contributes nothing. The plan supplies its own
+    // layer), so keys the submitter attached land in RunStart. A null
+    // `meta` contributes nothing; `QueuedItem::plan` refused any other
+    // non-object at submission. The plan supplies its own
     // plan_name/plan_args at OpenRun, so md carries only the submitter keys.
     let md: std::collections::HashMap<String, serde_json::Value> = item
         .meta
@@ -740,7 +741,7 @@ mod tests {
         let registry = Arc::new(reg);
 
         let queue = Arc::new(StdMutex::new(PlanQueue::new()));
-        let mut item = QueuedItem::plan("noop", json!({ "args": [] }));
+        let mut item = QueuedItem::plan("noop", json!({ "args": [] })).unwrap();
         // Keys chosen to avoid RunStart's typed fields (sample/group/owner/…),
         // so they surface in `extra`.
         item.meta = json!({ "purpose": "alignment", "operator": "sang" });

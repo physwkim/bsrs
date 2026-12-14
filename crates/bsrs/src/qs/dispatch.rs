@@ -1038,7 +1038,10 @@ fn queue_item_add(
             if registry.plan(&name).is_none() {
                 return err(format!("unknown plan: {name}"));
             }
-            QueuedItem::plan(name, item)
+            match QueuedItem::plan(name, item) {
+                Ok(q) => q,
+                Err(e) => return err(e),
+            }
         }
         "instruction" => {
             if name != "queue_stop" {
@@ -1117,13 +1120,18 @@ fn queue_item_add_batch(
             .and_then(|v| v.as_str())
             .map(str::to_string);
         match name {
-            Some(n) if registry.plan(&n).is_some() => {
-                let mut qi = QueuedItem::plan(n, item.clone());
-                qi.user = batch_user.clone();
-                qi.user_group = batch_user_group.clone();
-                prepared.push(qi);
-                results.push(json!({"success": true, "msg": ""}));
-            }
+            Some(n) if registry.plan(&n).is_some() => match QueuedItem::plan(n, item.clone()) {
+                Ok(mut qi) => {
+                    qi.user = batch_user.clone();
+                    qi.user_group = batch_user_group.clone();
+                    prepared.push(qi);
+                    results.push(json!({"success": true, "msg": ""}));
+                }
+                Err(e) => {
+                    results.push(json!({"success": false, "msg": e}));
+                    had_error = true;
+                }
+            },
             Some(n) => {
                 results.push(json!({"success": false, "msg": format!("unknown plan: {n}")}));
                 had_error = true;
@@ -1201,8 +1209,11 @@ fn queue_item_update(queue: &Arc<StdMutex<PlanQueue>>, params: &Value) -> Value 
         .get("replace")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    let new_item = match QueuedItem::plan(name, item) {
+        Ok(q) => q,
+        Err(e) => return err(e),
+    };
     let mut q = queue.lock().unwrap();
-    let new_item = QueuedItem::plan(name, item);
     let result = if replace {
         q.replace_at_uid(&uid, new_item)
     } else {
@@ -1498,6 +1509,10 @@ fn queue_item_execute(
         Ok(p) => p,
         Err(e) => return err(format!("plan build failed: {e}")),
     };
+    let mut queued = match QueuedItem::plan(name, item) {
+        Ok(q) => q,
+        Err(e) => return err(e),
+    };
     let e_guard = rt.block_on(engine.lock());
     let re = match e_guard.as_ref() {
         Some(r) => r.clone(),
@@ -1518,7 +1533,6 @@ fn queue_item_execute(
         None => return err("cannot execute item: a queue worker is already running"),
     };
     let generation = claim.generation();
-    let mut queued = QueuedItem::plan(name, item);
     queued.user = params
         .get("user")
         .and_then(|v| v.as_str())
