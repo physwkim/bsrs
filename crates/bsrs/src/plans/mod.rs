@@ -1954,6 +1954,14 @@ pub fn grid_scan_nd(
     let bounds: Vec<(f64, f64, usize)> = axes.iter().map(|(_, _, s, e, n)| (*s, *e, *n)).collect();
     let snaking = snake_axes.to_flags(axes.len());
     let pts = patterns::outer_product_snake(&bounds, &snaking);
+    let snake_axes = match &snake_axes {
+        SnakeAxes::None => serde_json::json!(false),
+        SnakeAxes::All => serde_json::json!(true),
+        SnakeAxes::Axes(idxs) => idxs
+            .iter()
+            .filter_map(|&i| axes.get(i).map(|(m, ..)| serde_json::json!(m.name())))
+            .collect(),
+    };
     let plan_args = serde_json::json!({
         "detectors": arg_names(&detectors),
         "args": axes
@@ -1967,7 +1975,7 @@ pub fn grid_scan_nd(
                 ]
             })
             .collect::<Vec<_>>(),
-        "snake_axes": snaking,
+        "snake_axes": snake_axes,
     });
     let motors: Vec<(Arc<dyn MovableObj>, Arc<dyn ReadableObj>)> =
         axes.into_iter().map(|(m, r, ..)| (m, r)).collect();
@@ -4291,7 +4299,7 @@ mod tests {
             md.extra["plan_args"],
             serde_json::json!({"detectors": [],
                 "args": ["a", 0.0, 1.0, 2, "b", 0.0, 1.0, 2, "c", 0.0, 1.0, 2],
-                "snake_axes": [false, true, true]})
+                "snake_axes": true})
         );
     }
 
