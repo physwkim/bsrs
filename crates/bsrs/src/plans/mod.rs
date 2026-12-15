@@ -1594,6 +1594,21 @@ pub type RelListGridAxis = (Arc<dyn LocatableObj>, Arc<dyn ReadableObj>, Vec<f64
 /// `inner_list_product`), unlike the outer-product [`ListGridAxis`].
 pub type ListScanAxis = (Arc<dyn MovableObj>, Arc<dyn ReadableObj>, Vec<f64>);
 
+/// One axis of a relative [`rel_scan_nd`]: `(motor, motor_reader, start,
+/// stop)`, the bounds offsets from the motor's setpoint.
+pub type RelScanAxis = (Arc<dyn LocatableObj>, Arc<dyn ReadableObj>, f64, f64);
+
+/// One axis of a relative [`rel_list_scan_nd`]: `(motor, motor_reader,
+/// points)`, the points offsets from the motor's setpoint.
+pub type RelListScanAxis = (Arc<dyn LocatableObj>, Arc<dyn ReadableObj>, Vec<f64>);
+
+/// One axis of [`grid_scan_nd`]: `(motor, motor_reader, start, stop, num)`.
+pub type GridAxis = (Arc<dyn MovableObj>, Arc<dyn ReadableObj>, f64, f64, usize);
+
+/// One axis of [`rel_grid_scan_nd`]: `(motor, motor_reader, start, stop,
+/// num)`, the bounds offsets from the motor's setpoint.
+pub type RelGridAxis = (Arc<dyn LocatableObj>, Arc<dyn ReadableObj>, f64, f64, usize);
+
 /// `inner_product_scan(dets, num, [(motor1, s1, e1), ...])` — all motors move
 /// together (linspaced) for `num` points. Mirrors bluesky's
 /// `inner_product_scan` for the typical positional-only argument shape.
@@ -1924,6 +1939,108 @@ pub fn rel_list_grid_scan(
             })
             .collect();
         preprocessors::reset_to(list_grid_scan(detectors, abs_axes), &starts)
+    })
+}
+
+/// `grid_scan(dets, m1, s1, e1, n1, m2, s2, e2, n2, …, snake_axes)` over any
+/// number of axes, the first the slowest (bluesky `plans.grid_scan`, an
+/// `outer_product` cycler through `scan_nd`). The 2-D [`grid_scan_snake`]
+/// predates it.
+pub fn grid_scan_nd(
+    detectors: Vec<Arc<dyn ReadableObj>>,
+    axes: Vec<GridAxis>,
+    snake_axes: SnakeAxes,
+) -> Plan {
+    let bounds: Vec<(f64, f64, usize)> = axes.iter().map(|(_, _, s, e, n)| (*s, *e, *n)).collect();
+    let snaking = snake_axes.to_flags(axes.len());
+    let pts = patterns::outer_product_snake(&bounds, &snaking);
+    let plan_args = serde_json::json!({
+        "detectors": arg_names(&detectors),
+        "args": axes
+            .iter()
+            .flat_map(|(m, _, s, e, n)| {
+                [
+                    serde_json::json!(m.name()),
+                    serde_json::json!(s),
+                    serde_json::json!(e),
+                    serde_json::json!(n),
+                ]
+            })
+            .collect::<Vec<_>>(),
+        "snake_axes": snaking,
+    });
+    let motors: Vec<(Arc<dyn MovableObj>, Arc<dyn ReadableObj>)> =
+        axes.into_iter().map(|(m, r, ..)| (m, r)).collect();
+    let motor_readers: Vec<Arc<dyn ReadableObj>> =
+        motors.iter().map(|(_, mr)| mr.clone()).collect();
+    let md = scan_run_md(
+        "grid_scan",
+        &detectors,
+        &motor_readers,
+        Some(pts.len()),
+        AxisGrouping::Grid,
+        plan_args,
+    );
+    scan_nd_with_md(detectors, motors, pts, md, None)
+}
+
+/// [`grid_scan_nd`] with each axis's bounds offset by its motor's setpoint,
+/// every motor returned there afterwards (bluesky `plans.rel_grid_scan`).
+pub fn rel_grid_scan_nd(
+    detectors: Vec<Arc<dyn ReadableObj>>,
+    axes: Vec<RelGridAxis>,
+    snake_axes: SnakeAxes,
+) -> Plan {
+    let motors = axes.iter().map(|(m, ..)| m.clone()).collect();
+    preprocessors::from_start_setpoints("rel_grid_scan", motors, move |starts| {
+        let abs_axes: Vec<GridAxis> = axes
+            .into_iter()
+            .zip(&starts)
+            .map(|((motor, reader, s, e, n), (_, at))| {
+                let motor: Arc<dyn MovableObj> = motor;
+                (motor, reader, s + at, e + at, n)
+            })
+            .collect();
+        preprocessors::reset_to(grid_scan_nd(detectors, abs_axes, snake_axes), &starts)
+    })
+}
+
+/// N-motor [`scan`] with each axis's bounds offset by its motor's setpoint,
+/// every motor returned there afterwards (bluesky `plans.rel_scan`).
+pub fn rel_scan_nd(
+    detectors: Vec<Arc<dyn ReadableObj>>,
+    axes: Vec<RelScanAxis>,
+    num: usize,
+) -> Plan {
+    let motors = axes.iter().map(|(m, ..)| m.clone()).collect();
+    preprocessors::from_start_setpoints("rel_scan", motors, move |starts| {
+        let abs_axes: Vec<ScanAxis> = axes
+            .into_iter()
+            .zip(&starts)
+            .map(|((motor, reader, s, e), (_, at))| {
+                let motor: Arc<dyn MovableObj> = motor;
+                (motor, reader, s + at, e + at)
+            })
+            .collect();
+        preprocessors::reset_to(scan(detectors, abs_axes, num), &starts)
+    })
+}
+
+/// N-motor [`list_scan_nd`] with each axis's points offset by its motor's
+/// setpoint, every motor returned there afterwards (bluesky
+/// `plans.rel_list_scan`).
+pub fn rel_list_scan_nd(detectors: Vec<Arc<dyn ReadableObj>>, axes: Vec<RelListScanAxis>) -> Plan {
+    let motors = axes.iter().map(|(m, ..)| m.clone()).collect();
+    preprocessors::from_start_setpoints("rel_list_scan", motors, move |starts| {
+        let abs_axes: Vec<ListScanAxis> = axes
+            .into_iter()
+            .zip(&starts)
+            .map(|((motor, reader, points), (_, at))| {
+                let motor: Arc<dyn MovableObj> = motor;
+                (motor, reader, points.iter().map(|p| p + at).collect())
+            })
+            .collect();
+        preprocessors::reset_to(list_scan_nd(detectors, abs_axes, None), &starts)
     })
 }
 
@@ -4122,6 +4239,105 @@ mod tests {
             0.0,
         );
         assert_xy_relative_offsets(abs, rel, 5.0, 7.0).await;
+    }
+
+    /// Where every motor stands at each event, by the scan's Sets so far.
+    fn visited(msgs: &[Msg], motors: &[&str]) -> Vec<Vec<f64>> {
+        let mut at = vec![f64::NAN; motors.len()];
+        let mut points = Vec::new();
+        for m in msgs {
+            match m {
+                Msg::Set { obj, value, group } if group.as_deref() != Some("reset") => {
+                    let i = motors.iter().position(|n| *n == obj.name()).unwrap();
+                    at[i] = *value;
+                }
+                Msg::Create { .. } => points.push(at.clone()),
+                _ => {}
+            }
+        }
+        points
+    }
+
+    fn fake(name: &str, bias: f64) -> Arc<FakeMotor> {
+        Arc::new(FakeMotor {
+            name: name.into(),
+            bias,
+        })
+    }
+
+    #[tokio::test]
+    async fn grid_scan_nd_runs_every_axis_slowest_first_and_snakes_the_rest() {
+        let axes: Vec<GridAxis> = ["a", "b", "c"]
+            .into_iter()
+            .map(|n| (fake(n, 0.0) as Arc<dyn MovableObj>, rdr(n), 0.0, 1.0, 2))
+            .collect();
+        let msgs = drain(grid_scan_nd(vec![], axes, SnakeAxes::All)).await;
+        let rows = [
+            [0., 0., 0.],
+            [0., 0., 1.],
+            [0., 1., 1.],
+            [0., 1., 0.],
+            [1., 1., 0.],
+            [1., 1., 1.],
+            [1., 0., 1.],
+            [1., 0., 0.],
+        ];
+        assert_eq!(visited(&msgs, &["a", "b", "c"]), rows.map(Vec::from));
+        let Msg::OpenRun(md) = &msgs[0] else {
+            panic!("{:?}", msgs[0])
+        };
+        assert_eq!(md.plan_name.as_deref(), Some("grid_scan"));
+        assert_eq!(
+            md.extra["plan_args"],
+            serde_json::json!({"detectors": [],
+                "args": ["a", 0.0, 1.0, 2, "b", 0.0, 1.0, 2, "c", 0.0, 1.0, 2],
+                "snake_axes": [false, true, true]})
+        );
+    }
+
+    #[tokio::test]
+    async fn rel_grid_scan_nd_offsets_each_axis_and_returns_it() {
+        let axes: Vec<RelGridAxis> = vec![
+            (fake("x", 10.0), rdr("xr"), 0.0, 1.0, 2),
+            (fake("y", 20.0), rdr("yr"), -1.0, 1.0, 2),
+        ];
+        let msgs = drain(rel_grid_scan_nd(vec![], axes, SnakeAxes::None)).await;
+        let rows = [[10., 19.], [10., 21.], [11., 19.], [11., 21.]];
+        assert_eq!(visited(&msgs, &["x", "y"]), rows.map(Vec::from));
+        assert_eq!(
+            named_reset_sets(&msgs),
+            vec![("x".to_string(), 10.0), ("y".to_string(), 20.0)]
+        );
+    }
+
+    #[tokio::test]
+    async fn rel_scan_nd_moves_every_motor_from_its_setpoint_and_returns_it() {
+        let axes: Vec<RelScanAxis> = vec![
+            (fake("x", 10.0), rdr("xr"), -1.0, 1.0),
+            (fake("y", 20.0), rdr("yr"), 0.0, 2.0),
+        ];
+        let msgs = drain(rel_scan_nd(vec![], axes, 3)).await;
+        let rows = [[9., 20.], [10., 21.], [11., 22.]];
+        assert_eq!(visited(&msgs, &["x", "y"]), rows.map(Vec::from));
+        assert_eq!(
+            named_reset_sets(&msgs),
+            vec![("x".to_string(), 10.0), ("y".to_string(), 20.0)]
+        );
+    }
+
+    #[tokio::test]
+    async fn rel_list_scan_nd_zips_offset_points_and_returns_every_motor() {
+        let axes: Vec<RelListScanAxis> = vec![
+            (fake("x", 10.0), rdr("xr"), vec![1.0, 2.0]),
+            (fake("y", 20.0), rdr("yr"), vec![5.0, 6.0]),
+        ];
+        let msgs = drain(rel_list_scan_nd(vec![], axes)).await;
+        let rows = [[11., 25.], [12., 26.]];
+        assert_eq!(visited(&msgs, &["x", "y"]), rows.map(Vec::from));
+        assert_eq!(
+            named_reset_sets(&msgs),
+            vec![("x".to_string(), 10.0), ("y".to_string(), 20.0)]
+        );
     }
 
     #[tokio::test]
