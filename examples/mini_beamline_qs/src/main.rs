@@ -15,7 +15,7 @@
 //!
 //! # terminal 2 — bump motor velocities (default 0.2 → 30s timeout
 //! # on a 1-unit step is too slow for scans)
-//! for pv in mini:ph:mtr.VELO mini:dot:mtrx.VELO mini:dot:mtry.VELO; do
+//! for pv in mini:{ph,edge,slit}:mtr.VELO mini:dot:mtrx.VELO mini:dot:mtry.VELO; do
 //!     caput "$pv" 5
 //! done
 //! # put the Kohzu sequencer in Auto mode — the IOC boots in Manual
@@ -39,6 +39,7 @@
 
 #![deny(missing_docs)]
 
+mod beamline;
 mod dcm;
 #[cfg(test)]
 #[path = "../../../crates/bsrs/tests/example_ioc/mod.rs"]
@@ -47,7 +48,6 @@ mod table;
 
 use std::sync::Arc;
 
-use bsrs::core::msg::{LocatableObj, MovableObj, ReadableObj};
 use bsrs::engine::md_file::default_path as default_md_path;
 use bsrs::engine::RunEngine;
 use bsrs::host::checkpoint_store::{default_path as default_ckpt_path, JsonlCheckpointStore};
@@ -164,83 +164,12 @@ async fn run(args: Args) -> i32 {
         .init();
 
     let mut reg = Registry::new();
-    reg.register_plan_count("count");
-    reg.register_plan_mv("mv");
-    reg.register_plan_scan("scan");
-    reg.register_plan_rel_scan("rel_scan");
-
-    // ---- single-axis CA devices (so plain plans still work) ----
-    let ph_mtr = match bsrs::host::ca_devices::CaMotor::connect_async(
-        "ph_mtr",
-        "mini:ph:mtr.VAL",
-        "mini:ph:mtr.RBV",
-    )
-    .await
-    {
-        Ok(m) => m,
-        Err(e) => {
-            eprintln!("mini-beamline-qs: ph_mtr: {e}");
-            return 2;
-        }
-    };
-    reg.register_positioner("ph_mtr", ph_mtr);
-    tracing::info!(target: "mini-beamline-qs", "registered ph_mtr");
-
-    let ph_det =
-        match bsrs::host::ca_devices::CaDetector::connect_async("ph_det", "mini:ph:DetValue_RBV")
-            .await
-        {
-            Ok(d) => d,
-            Err(e) => {
-                eprintln!("mini-beamline-qs: ph_det: {e}");
-                return 2;
-            }
-        };
-    reg.register_readable("ph_det", ph_det.clone() as Arc<dyn ReadableObj>);
-    reg.register_monitorable("ph_det", ph_det);
-    tracing::info!(target: "mini-beamline-qs", "registered ph_det");
-
-    // ---- composite Dcm: energy + theta_rbv ----
-    let dcm = match dcm::Dcm::connect(
-        "dcm",
-        "mini:BraggEAO",
-        "mini:BraggERdbkAO",
-        "mini:KohzuMoving",
-        "mini:BraggThetaRdbkAO",
-    )
-    .await
-    {
-        Ok(d) => d,
-        Err(e) => {
-            eprintln!("mini-beamline-qs: dcm: {e}");
-            return 2;
-        }
-    };
-    reg.register_readable("dcm", dcm.clone() as Arc<dyn ReadableObj>);
-    reg.register_movable("dcm", dcm.clone() as Arc<dyn MovableObj>);
-    reg.register_locatable("dcm", dcm.clone() as Arc<dyn LocatableObj>);
-    reg.register_lua_methods("dcm", dcm);
-    tracing::info!(target: "mini-beamline-qs", "registered composite dcm");
-
-    // ---- composite Table: x + y ----
-    let table = match table::Table::connect(
-        "table",
-        "mini:dot:mtrx.VAL",
-        "mini:dot:mtrx.RBV",
-        "mini:dot:mtry.VAL",
-        "mini:dot:mtry.RBV",
-    )
-    .await
-    {
-        Ok(t) => t,
-        Err(e) => {
-            eprintln!("mini-beamline-qs: table: {e}");
-            return 2;
-        }
-    };
-    reg.register_readable("table", table.clone() as Arc<dyn ReadableObj>);
-    reg.register_lua_methods("table", table);
-    tracing::info!(target: "mini-beamline-qs", "registered composite table");
+    beamline::register_plans(&mut reg);
+    if let Err(e) = beamline::register_devices(&mut reg).await {
+        eprintln!("mini-beamline-qs: {e}");
+        return 2;
+    }
+    tracing::info!(target: "mini-beamline-qs", "registered {:?}", reg.device_names());
 
     // ---- daemon-side Lua bridge + checkpoint store ----
     let engine_slot = Arc::new(TMutex::new(None));
@@ -348,6 +277,88 @@ mod tests {
         let socket = omq::Context::new().blocking_socket(kind, Options::default());
         socket.connect(at).unwrap();
         socket
+    }
+
+    fn listed(reply: &Value, key: &str) -> Vec<String> {
+        let mut names: Vec<String> = reply[key].as_object().unwrap().keys().cloned().collect();
+        names.sort();
+        names
+    }
+
+    fn sorted(names: impl IntoIterator<Item = impl Into<String>>) -> Vec<String> {
+        let mut names: Vec<String> = names.into_iter().map(Into::into).collect();
+        names.sort();
+        names
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn plans_allowed_lists_every_plan() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut reg = Registry::new();
+        beamline::register_plans(&mut reg);
+        let server = server_builder(&args(&[]), reg, &dir.path().join("ckpt.jsonl"))
+            .build()
+            .unwrap();
+        let shutdown = server.shutdown_handle();
+        run(server);
+        let req = connect(SocketType::Req, shutdown.control_endpoint());
+        let r = rpc(&req, "plans_allowed", json!({}));
+        assert_eq!(
+            listed(&r, "plans_allowed"),
+            sorted(beamline::PLANS.map(|(n, _)| n)),
+            "{r}"
+        );
+        shutdown.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "needs BSRS_EPICS_RS; see crates/bsrs/tests/example_ioc"]
+    async fn every_device_is_allowed_and_a_2d_grid_scan_runs_on_the_ioc() {
+        crate::example_ioc::boot("mini-ioc", "mini-beamline");
+        let dir = tempfile::tempdir().unwrap();
+        let mut reg = Registry::new();
+        beamline::register_plans(&mut reg);
+        beamline::register_devices(&mut reg).await.unwrap();
+        let motors = reg.clone();
+        let server = server_builder(&args(&[]), reg, &dir.path().join("ckpt.jsonl"))
+            .build()
+            .unwrap();
+        let shutdown = server.shutdown_handle();
+        run(server);
+        let req = connect(SocketType::Req, shutdown.control_endpoint());
+
+        let r = rpc(&req, "devices_allowed", json!({}));
+        let devices = listed(&r, "devices_allowed");
+        let named = beamline::MOTORS
+            .iter()
+            .chain(&beamline::READABLES)
+            .map(|(n, _)| *n)
+            .chain(["dot_det", "dcm", "table"]);
+        for name in named {
+            assert!(devices.iter().any(|d| d == name), "{name}: {r}");
+        }
+
+        assert_eq!(rpc(&req, "environment_open", json!({}))["success"], true);
+        let item = json!({"item": {"item_type": "plan", "name": "grid_scan",
+            "args": [["ph_det", "dot_det"], "dot_mtrx", -10, 10, 3, "dot_mtry", -5, 5, 2],
+            "kwargs": {"snake_axes": true}}});
+        let r = rpc(&req, "queue_item_add", item);
+        assert_eq!(r["success"], true, "{r}");
+        assert_eq!(rpc(&req, "queue_start", json!({}))["success"], true);
+        let item = loop {
+            let history = rpc(&req, "history_get", json!({}));
+            if let Some(item) = history["items"].get(0) {
+                break item.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        };
+        assert_eq!(item["result"]["exit_status"], "success", "{item}");
+        assert_eq!(item["result"]["run_uids"].as_array().map(Vec::len), Some(1));
+        for (motor, last) in [("dot_mtrx", 10.0), ("dot_mtry", 5.0)] {
+            let at = motors.locatable(motor).unwrap().locate_dyn().await.unwrap();
+            assert!((at.readback - last).abs() < 0.01, "{motor} at {at:?}");
+        }
+        shutdown.shutdown();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
