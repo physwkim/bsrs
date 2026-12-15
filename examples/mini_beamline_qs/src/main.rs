@@ -87,6 +87,13 @@ struct Args {
     /// without credentials, api_key fingerprint, group, outcome).
     #[arg(long)]
     requests: Option<String>,
+
+    /// Optional path to a permissions.toml file that gates JSON-RPC
+    /// methods by user group. Without this flag, the server runs
+    /// permissive — every method is allowed for every caller.
+    /// Callers identify themselves by `params.api_key`.
+    #[arg(long)]
+    permissions: Option<std::path::PathBuf>,
 }
 
 /// The server `args` asks for, over `reg`, with `RE.md` kept beside the
@@ -103,6 +110,9 @@ fn server_builder(args: &Args, reg: Registry, ckpt_path: &std::path::Path) -> Se
         .environment_hook(Arc::new(PersistMetadata(md)));
     if let Some(addr) = &args.requests {
         sb = sb.request_address(addr);
+    }
+    if let Some(path) = &args.permissions {
+        sb = sb.permissions_path(path.clone());
     }
     sb
 }
@@ -335,5 +345,36 @@ mod tests {
         let m: Value = serde_json::from_slice(m.part_slice(1).unwrap()).unwrap();
         assert_eq!(m["method"], "status");
         shutdown.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn permissions_admits_a_write_only_with_its_groups_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("permissions.toml");
+        let toml = r#"
+            default_group = "viewer"
+            [user_groups.viewer]
+            read_only = true
+            [user_groups.gate]
+            allowed_plans = [".*"]
+            allowed_devices = [".*"]
+            [api_keys]
+            "gate-key" = "gate"
+        "#;
+        std::fs::write(&file, toml).unwrap();
+        let file = file.to_str().unwrap();
+        for (flags, anyone, keyed) in [
+            (&[][..], true, true),
+            (&["--permissions", file][..], false, true),
+        ] {
+            let (server, shutdown) = start(flags, dir.path());
+            run(server);
+            let req = connect(SocketType::Req, shutdown.control_endpoint());
+            let r = rpc(&req, "queue_clear", json!({}));
+            assert_eq!(r["success"], anyone, "{flags:?}: {r}");
+            let r = rpc(&req, "queue_clear", json!({"api_key": "gate-key"}));
+            assert_eq!(r["success"], keyed, "{flags:?}: {r}");
+            shutdown.shutdown();
+        }
     }
 }
