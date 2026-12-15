@@ -771,6 +771,7 @@ async fn function_execute_returns_task_uid_and_item() {
     let shutdown = spawn_server_with_eval(reg, Arc::new(MockEval));
     tokio::time::sleep(Duration::from_millis(300)).await;
     let req = req_socket(shutdown.control_endpoint());
+    open_env(&req);
 
     // function_execute with item_type="function".
     let r = rpc(
@@ -1645,6 +1646,23 @@ impl bsrs::qs::LuaEvaluator for MockEval {
     }
 }
 
+/// Open the environment: a task, like a plan, starts only from idle.
+fn open_env(req: &Socket) {
+    let r = rpc(req, "environment_open", json!({}));
+    assert_eq!(r["success"], true, "{r}");
+}
+
+/// Wait until the manager is idle again, for up to 3 s.
+async fn until_idle(req: &Socket) {
+    for _ in 0..60 {
+        if rpc(req, "status", json!({}))["manager_state"] == "idle" {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the manager never went idle");
+}
+
 fn spawn_server_with_eval(reg: Registry, ev: Arc<dyn bsrs::qs::LuaEvaluator>) -> ServerShutdown {
     let server = Server::builder()
         .control_address("tcp://127.0.0.1:*")
@@ -1666,6 +1684,7 @@ async fn lua_eval_async_returns_task_uid_and_completes() {
     let shutdown = spawn_server_with_eval(reg, Arc::new(MockEval));
     tokio::time::sleep(Duration::from_millis(300)).await;
     let req = req_socket(shutdown.control_endpoint());
+    open_env(&req);
 
     let r = rpc(&req, "lua_eval", json!({"source": "0"}));
     assert!(r["success"].as_bool().unwrap_or(false), "{r}");
@@ -1728,12 +1747,15 @@ async fn code_requests_hand_their_meta_to_the_cell() {
     let shutdown = spawn_server_with_eval(Registry::new(), ev.clone());
     tokio::time::sleep(Duration::from_millis(300)).await;
     let req = req_socket(shutdown.control_endpoint());
+    open_env(&req);
     let meta = json!({"gate_token": "T-1", "gate_req": "R-1"});
 
     let r = rpc(&req, "lua_eval", json!({"source": "1", "meta": meta}));
     assert_eq!(r["success"], true, "{r}");
+    until_idle(&req).await;
     let r = rpc(&req, "lua_eval", json!({"source": "1"}));
     assert_eq!(r["success"], true, "{r}");
+    until_idle(&req).await;
     let item = json!({"item_type": "function", "name": "f", "meta": meta});
     let r = rpc(&req, "function_execute", json!({"item": item}));
     assert_eq!(r["success"], true, "{r}");
@@ -1778,6 +1800,7 @@ async fn lua_eval_running_state_visible_during_eval() {
     let shutdown = spawn_server_with_eval(reg, Arc::new(MockEval));
     tokio::time::sleep(Duration::from_millis(300)).await;
     let req = req_socket(shutdown.control_endpoint());
+    open_env(&req);
 
     let r = rpc(&req, "lua_eval", json!({"source": "500"}));
     let uid = r["task_uid"].as_str().unwrap().to_string();
@@ -1813,6 +1836,7 @@ async fn lua_eval_propagates_failure() {
     let shutdown = spawn_server_with_eval(reg, Arc::new(MockEval));
     tokio::time::sleep(Duration::from_millis(300)).await;
     let req = req_socket(shutdown.control_endpoint());
+    open_env(&req);
 
     let r = rpc(&req, "lua_eval", json!({"source": "0 BOOM"}));
     let uid = r["task_uid"].as_str().unwrap().to_string();
@@ -1831,6 +1855,49 @@ async fn lua_eval_propagates_failure() {
     }
     assert!(done);
 
+    shutdown.shutdown();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+}
+
+/// While a task runs the manager is `executing_task` and nothing else
+/// starts: no item, no queue, no second task, no close, as
+/// bluesky-queueserver starts a plan or a task only from idle.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_running_task_holds_the_manager_busy() {
+    let mut reg = Registry::new();
+    reg.register_readable("det1", SoftDetector::new("det1") as Arc<dyn ReadableObj>);
+    reg.register_plan_count("count");
+    let shutdown = spawn_server_with_eval(reg, Arc::new(MockEval));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let req = req_socket(shutdown.control_endpoint());
+    open_env(&req);
+
+    let r = rpc(&req, "lua_eval", json!({"source": "800"}));
+    assert_eq!(r["success"], true, "{r}");
+    let s = rpc(&req, "status", json!({}));
+    assert_eq!(s["manager_state"], "executing_task", "{s}");
+    let count = json!({"item": {"name": "count", "args": [["det1"], 1]}});
+    for (method, params) in [
+        ("queue_item_execute", count.clone()),
+        ("queue_start", json!({})),
+        ("lua_eval", json!({"source": "0"})),
+        (
+            "function_execute",
+            json!({"item": {"item_type": "function", "name": "f"}}),
+        ),
+        ("environment_close", json!({})),
+    ] {
+        let r = rpc(&req, method, params);
+        assert_eq!(r["success"], false, "{method}: {r}");
+        assert!(
+            r["msg"].as_str().unwrap().contains("executing_task"),
+            "{method}: {r}"
+        );
+    }
+
+    until_idle(&req).await;
+    let r = rpc(&req, "queue_item_execute", count);
+    assert_eq!(r["success"], true, "{r}");
     shutdown.shutdown();
     tokio::time::sleep(Duration::from_millis(300)).await;
 }
@@ -2156,6 +2223,107 @@ async fn kernel_interrupt_aborts_the_cells_own_plan() {
     tokio::time::sleep(Duration::from_millis(300)).await;
 }
 
+/// `re_pause` pauses a plan a task runs, as bluesky-queueserver's worker
+/// pauses whatever plan its RE runs; a deferred pause is pending until the
+/// plan's next checkpoint, and the task holds the manager throughout.
+#[cfg(feature = "host")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn re_pause_pauses_a_plan_a_task_runs() {
+    let shutdown = spawn_lua_server(Registry::new());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let req = req_socket(shutdown.control_endpoint());
+    open_environment(&req).await;
+    let source = "function slow()
+            coroutine.yield(msg.open_run())
+            coroutine.yield(msg.sleep(0.6))
+            for i = 1, 200 do
+                coroutine.yield(msg.checkpoint())
+                coroutine.yield(msg.sleep(0.02))
+            end
+            coroutine.yield(msg.close_run())
+        end
+        RE:run(plan(slow))";
+    let r = rpc(&req, "lua_eval", json!({ "source": source }));
+    let uid = r["task_uid"].as_str().expect("task_uid").to_owned();
+    poll(&req, "status", json!({}), |s| s["re_state"] == "running").await;
+
+    let r = rpc(&req, "re_pause", json!({"option": "deferred"}));
+    assert_eq!(r["success"], true, "{r}");
+    let s = rpc(&req, "status", json!({}));
+    assert_eq!(
+        (&s["re_state"], &s["pause_pending"]),
+        (&json!("running"), &json!(true)),
+        "{s}"
+    );
+    let s = poll(&req, "status", json!({}), |s| s["re_state"] == "paused").await;
+    assert_eq!(s["pause_pending"], false, "{s}");
+    assert_eq!(s["manager_state"], "executing_task", "{s}");
+
+    let r = rpc(&req, "re_resume", json!({}));
+    assert_eq!(r["success"], true, "{r}");
+    poll(&req, "status", json!({}), |s| s["re_state"] == "running").await;
+    rpc(&req, "re_abort", json!({}));
+    poll(&req, "task_result", json!({"task_uid": uid}), |r| {
+        r["status"] != "running"
+    })
+    .await;
+    let s = rpc(&req, "status", json!({}));
+    assert_eq!(s["manager_state"], "idle", "{s}");
+    shutdown.shutdown();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+}
+
+/// After `environment_close` and `environment_open`, a cell drives the
+/// reopened engine, the one status and `re_abort` see, in fresh globals.
+#[cfg(feature = "host")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cell_after_a_reopen_drives_the_reopened_engine() {
+    let shutdown = spawn_lua_server(Registry::new());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let req = req_socket(shutdown.control_endpoint());
+    open_environment(&req).await;
+    let r = rpc(&req, "lua_eval", json!({"source": "x = 41"}));
+    assert_eq!(r["success"], true, "{r}");
+    until_idle(&req).await;
+    let r = rpc(&req, "environment_close", json!({}));
+    assert_eq!(r["success"], true, "{r}");
+    poll(&req, "status", json!({}), |s| {
+        s["worker_environment_exists"] == false
+    })
+    .await;
+    open_environment(&req).await;
+
+    let source = "function slow()
+            coroutine.yield(msg.open_run())
+            for i = 1, 200 do
+                coroutine.yield(msg.checkpoint())
+                coroutine.yield(msg.sleep(0.02))
+            end
+            coroutine.yield(msg.close_run())
+        end
+        RE:run(plan(slow))";
+    let r = rpc(&req, "lua_eval", json!({ "source": source }));
+    let uid = r["task_uid"].as_str().expect("task_uid").to_owned();
+    poll(&req, "status", json!({}), |s| s["re_state"] == "running").await;
+    let r = rpc(&req, "re_abort", json!({}));
+    assert_eq!(r["success"], true, "{r}");
+    poll(&req, "task_result", json!({"task_uid": uid}), |r| {
+        r["status"] != "running"
+    })
+    .await;
+    until_idle(&req).await;
+
+    let r = rpc(&req, "lua_eval", json!({"source": "x"}));
+    let uid = r["task_uid"].as_str().expect("task_uid").to_owned();
+    let r = poll(&req, "task_result", json!({"task_uid": uid}), |r| {
+        r["status"] == "completed"
+    })
+    .await;
+    assert_eq!(r["result"]["return_value"], "nil", "{r}");
+    shutdown.shutdown();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+}
+
 /// With no cell running, an interrupt hits nothing and is refused, asked
 /// with `interrupt_task` or not.
 #[cfg(feature = "host")]
@@ -2224,6 +2392,7 @@ async fn lua_eval_panic_surfaces_as_failed_task() {
     let shutdown = spawn_server_with_eval(reg, Arc::new(PanickingEval));
     tokio::time::sleep(Duration::from_millis(300)).await;
     let req = req_socket(shutdown.control_endpoint());
+    open_env(&req);
 
     let r = rpc(&req, "lua_eval", json!({"source": "anything"}));
     let uid = r["task_uid"].as_str().expect("task_uid").to_string();
@@ -2307,6 +2476,8 @@ async fn rbac_admin_task_result_blocked_for_non_admin() {
     });
     tokio::time::sleep(Duration::from_millis(300)).await;
     let req = req_socket(shutdown.control_endpoint());
+    let r = rpc(&req, "environment_open", json!({"api_key": "boss-key"}));
+    assert_eq!(r["success"], true, "{r}");
 
     // Admin issues lua_eval, gets a task_uid.
     let r = rpc(
@@ -2339,6 +2510,112 @@ async fn rbac_admin_task_result_blocked_for_non_admin() {
     assert!(
         r["status"].as_str().is_some(),
         "admin task_status should succeed: {r}"
+    );
+
+    shutdown.shutdown();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+}
+
+/// A plan item naming a device outside the group's `allowed_devices` is
+/// refused at the gate, before the item runs or is queued.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_item_may_name_only_allowed_devices() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("permissions.toml");
+    std::fs::write(
+        &path,
+        r#"
+        default_group = "user"
+        [user_groups.user]
+        allowed_plans = [".*"]
+        allowed_devices = ["m1"]
+    "#,
+    )
+    .unwrap();
+    let mut reg = Registry::new();
+    for name in ["m1", "m2"] {
+        reg.register_positioner(name, Arc::new(SoftMotor::new(name, Some(0.0))));
+    }
+    reg.register_plan_mv("mv");
+    let shutdown = spawn_server_with_perms(reg, path);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let req = req_socket(shutdown.control_endpoint());
+    open_env(&req);
+
+    for method in ["queue_item_execute", "queue_item_add"] {
+        let r = rpc(
+            &req,
+            method,
+            json!({"item": {"name": "mv", "args": ["m2", 1.0]}}),
+        );
+        assert_eq!(r["success"], false, "{method}: {r}");
+        assert!(
+            r["msg"].as_str().unwrap().contains("\"m2\""),
+            "{method}: {r}"
+        );
+    }
+    let q = rpc(&req, "queue_get", json!({}));
+    assert_eq!(q["items"], json!([]), "{q}");
+    let r = rpc(
+        &req,
+        "queue_item_execute",
+        json!({"item": {"name": "mv", "args": ["m1", 1.0]}}),
+    );
+    assert_eq!(r["success"], true, "{r}");
+
+    shutdown.shutdown();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+}
+
+/// `kernel_interrupt` takes the API key as every method does: the gate
+/// reads it, and the method never sees it as one of its parameters.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn kernel_interrupt_takes_the_api_key() {
+    let toml = r#"
+        default_group = "viewer"
+
+        [user_groups.viewer]
+        read_only = true
+
+        [user_groups.boss]
+        admin = true
+        allowed_plans = [".*"]
+        allowed_devices = [".*"]
+
+        [api_keys]
+        "boss-key" = "boss"
+    "#;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("permissions.toml");
+    std::fs::write(&path, toml).unwrap();
+    let server = Server::builder()
+        .control_address("tcp://127.0.0.1:*")
+        .document_address("tcp://127.0.0.1:*")
+        .registry(Registry::new())
+        .permissions_path(path)
+        .lua_evaluator(Arc::new(MockEval))
+        .build()
+        .expect("server build");
+    let shutdown = server.shutdown_handle();
+    tokio::spawn(async move {
+        let _ = server.run_async().await;
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let req = req_socket(shutdown.control_endpoint());
+    let r = rpc(&req, "environment_open", json!({"api_key": "boss-key"}));
+    assert_eq!(r["success"], true, "{r}");
+
+    let r = rpc(&req, "kernel_interrupt", json!({"interrupt_task": true}));
+    assert!(r["msg"].as_str().unwrap().contains("not admin"), "{r}");
+    let r = rpc(
+        &req,
+        "kernel_interrupt",
+        json!({"interrupt_task": true, "api_key": "boss-key"}),
+    );
+    assert_eq!(r["success"], false, "{r}");
+    assert!(
+        r["msg"].as_str().unwrap().contains("no running cell"),
+        "{r}"
     );
 
     shutdown.shutdown();

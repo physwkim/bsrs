@@ -498,7 +498,7 @@ mod repl {
 
 /// The API key to send: `--api-key` if given, else `BSRS_QS_API_KEY`
 /// (empty means unset).
-fn api_key(flag: Option<&str>) -> Option<String> {
+pub(crate) fn api_key(flag: Option<&str>) -> Option<String> {
     flag.map(str::to_string).or_else(|| {
         std::env::var("BSRS_QS_API_KEY")
             .ok()

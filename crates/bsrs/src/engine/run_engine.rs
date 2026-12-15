@@ -1393,6 +1393,13 @@ impl RunEngine {
         self.ctl.is_paused.load(Ordering::SeqCst)
     }
 
+    /// Whether a deferred pause was requested and has not yet reached a
+    /// checkpoint. Bluesky's `RE.deferred_pause_requested`: a pause asked
+    /// past the run's last checkpoint stays requested until the next run.
+    pub fn deferred_pause_requested(&self) -> bool {
+        self.deferred_pause.load(Ordering::SeqCst)
+    }
+
     /// Install a SIGINT handler implementing bluesky's 3-tap pattern:
     /// 1st = `pause(false)`, 2nd = `abort`, 3rd = `halt`.
     ///
@@ -3270,6 +3277,14 @@ impl RunEngine {
         // Normalizer hook — runs after validator.
         if let Some(n) = self.md_normalizer.lock().unwrap().clone() {
             merged = n(merged)?;
+        }
+        if let Some(key) = ["uid", "time"]
+            .into_iter()
+            .find(|k| merged.contains_key(*k))
+        {
+            return Err(BsrsError::Plan(format!(
+                "run metadata may not set '{key}': the start document makes its own"
+            )));
         }
         // The md is final. Its scan_id moves into the typed field: `extra` is
         // flattened beside it, so a copy left there serialises the key twice.

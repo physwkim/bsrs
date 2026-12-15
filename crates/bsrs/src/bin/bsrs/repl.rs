@@ -904,7 +904,35 @@ pub fn run(args: ReplArgs) -> i32 {
         };
     }
 
-    interactive_loop(&lua)
+    interactive_loop(&mut LocalLua(lua))
+}
+
+/// What the prompt drives: where its input runs, and the Lua state that
+/// completion and `name?` read.
+pub(crate) trait Session {
+    /// Run one complete input, printing what it prints and returns.
+    fn eval(&mut self, src: &str);
+    /// Run a Lua file (`:script`).
+    fn script(&mut self, path: &std::path::Path) -> Result<(), String>;
+    /// Read the Lua state; `None` while it is out of reach.
+    fn with_lua<R>(&self, f: impl FnOnce(&mlua::Lua) -> R) -> Option<R>;
+}
+
+/// The `bsrs repl` session: a Lua state of its own, in this thread.
+struct LocalLua(mlua::Lua);
+
+impl Session for LocalLua {
+    fn eval(&mut self, src: &str) {
+        eval_line(&self.0, src)
+    }
+
+    fn script(&mut self, path: &std::path::Path) -> Result<(), String> {
+        run_file(&self.0, path)
+    }
+
+    fn with_lua<R>(&self, f: impl FnOnce(&mlua::Lua) -> R) -> Option<R> {
+        Some(f(&self.0))
+    }
 }
 
 pub(crate) fn run_file(lua: &mlua::Lua, path: &std::path::Path) -> Result<(), String> {
@@ -915,7 +943,7 @@ pub(crate) fn run_file(lua: &mlua::Lua, path: &std::path::Path) -> Result<(), St
         .map_err(|e| format!("{e}"))
 }
 
-pub(crate) fn interactive_loop(lua: &mlua::Lua) -> i32 {
+pub(crate) fn interactive_loop(session: &mut impl Session) -> i32 {
     // Persistent, file-backed history (fish-style autosuggestion reads from it
     // via the DefaultHinter below). Fall back to in-memory if the file can't
     // be opened.
@@ -941,7 +969,7 @@ pub(crate) fn interactive_loop(lua: &mlua::Lua) -> i32 {
     // state now (built-ins + anything `--init` defined) and refreshed after
     // every input that can change globals.
     let model = Arc::new(Mutex::new(CompletionModel::default()));
-    refresh_completion(&model, lua);
+    session.with_lua(|lua| refresh_completion(&model, lua));
 
     let mut line_editor = Reedline::create()
         .with_completer(Box::new(BsrsCompleter::new(model.clone())))
@@ -969,7 +997,10 @@ pub(crate) fn interactive_loop(lua: &mlua::Lua) -> i32 {
                 }
                 // IPython-style introspection: `name?` / `name??`.
                 if let Some((target, verbose)) = parse_introspect(trimmed) {
-                    print!("{}", introspect_report(lua, &target, verbose));
+                    match session.with_lua(|lua| introspect_report(lua, &target, verbose)) {
+                        Some(report) => print!("{report}"),
+                        None => eprintln!("error: the Lua state is busy or closed"),
+                    }
                     continue;
                 }
                 // Slash-style commands.
@@ -981,19 +1012,19 @@ pub(crate) fn interactive_loop(lua: &mlua::Lua) -> i32 {
                     ":quit" | ":exit" => break,
                     cmd if cmd.starts_with(":script ") => {
                         let path = cmd[":script ".len()..].trim();
-                        if let Err(e) = run_file(lua, std::path::Path::new(path)) {
+                        if let Err(e) = session.script(std::path::Path::new(path)) {
                             eprintln!("error: {e}");
                         }
-                        refresh_completion(&model, lua);
+                        session.with_lua(|lua| refresh_completion(&model, lua));
                         continue;
                     }
                     _ => {}
                 }
                 // reedline's validator has already ensured the input is a
                 // syntactically complete chunk (possibly multi-line).
-                eval_line(lua, &line);
+                session.eval(&line);
                 // Pick up any globals the input defined (or removed).
-                refresh_completion(&model, lua);
+                session.with_lua(|lua| refresh_completion(&model, lua));
             }
             // Ctrl-C aborts the line being edited; keep the session open.
             Ok(Signal::CtrlC) => println!("(interrupted)"),

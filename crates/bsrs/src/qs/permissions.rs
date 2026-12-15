@@ -54,7 +54,8 @@
 //!   `manager_test`, `manager_version`. Always allowed.
 //! - [`MethodClass::QueueAdd`] — `queue_item_add` / `queue_item_add_batch`
 //!   / `queue_item_execute`. Validate the plan name against the
-//!   group's `allowed_plans` regex set.
+//!   group's `allowed_plans` regex set, and every registered device the
+//!   item's arguments name against its `allowed_devices`.
 //! - [`MethodClass::QueueMutate`] — other queue ops, environment
 //!   ops, RE control. Denied for `read_only` groups.
 //! - [`MethodClass::Admin`] — `permissions_*`, `manager_stop`,
@@ -338,13 +339,22 @@ impl Permissions {
     /// `QueueAdd`, also validate
     /// **every** plan name in `params["item"]["name"]` /
     /// `params["items"][].name` (queueserver convention) — denying if
-    /// *any* item is outside the group's `allowed_plans`.
+    /// *any* item is outside the group's `allowed_plans` — and every string
+    /// in those items' `args` / `kwargs` that `is_device` takes for a
+    /// device name against its `allowed_devices`, as bluesky-queueserver's
+    /// `validate_plan` checks a plan's device parameters.
     /// Returns `Ok(())` on success, `Err(reason)` on denial.
     ///
     /// When `Permissions` was built via [`Self::permissive`] (no file
     /// configured), `check()` always returns `Ok` — the dispatcher
     /// behaves as it did before RBAC.
-    pub fn check(&self, method: &str, params: &Value, group: &str) -> Result<(), String> {
+    pub fn check(
+        &self,
+        method: &str,
+        params: &Value,
+        group: &str,
+        is_device: impl Fn(&str) -> bool,
+    ) -> Result<(), String> {
         let g = self.inner.read().unwrap();
         if !g.enforced {
             return Ok(());
@@ -372,6 +382,17 @@ impl Permissions {
                     if !policy.plan_allowed(&name) {
                         return Err(format!(
                             "RBAC: group {group:?} not allowed to run plan {name:?}"
+                        ));
+                    }
+                }
+                for item in items_from_params(params) {
+                    let mut names = Vec::new();
+                    for part in ["args", "kwargs"] {
+                        device_names(item.get(part), &is_device, &mut names);
+                    }
+                    if let Some(name) = names.into_iter().find(|n| !policy.device_allowed(n)) {
+                        return Err(format!(
+                            "RBAC: group {group:?} not allowed to use device {name:?}"
                         ));
                     }
                 }
@@ -484,6 +505,32 @@ impl Permissions {
     }
 }
 
+/// The plan items of a queueserver-shape `params`: `params.item`
+/// (single-add) and every entry of `params.items` (batch-add).
+fn items_from_params(params: &Value) -> impl Iterator<Item = &Value> {
+    let batch = params.get("items").and_then(Value::as_array);
+    params
+        .get("item")
+        .into_iter()
+        .chain(batch.into_iter().flatten())
+}
+
+/// Every string anywhere in `v` that `is_device` takes for a device name.
+fn device_names<'a>(
+    v: Option<&'a Value>,
+    is_device: &impl Fn(&str) -> bool,
+    out: &mut Vec<&'a str>,
+) {
+    match v {
+        Some(Value::String(s)) if is_device(s) => out.push(s),
+        Some(Value::Array(a)) => a.iter().for_each(|v| device_names(Some(v), is_device, out)),
+        Some(Value::Object(m)) => m
+            .values()
+            .for_each(|v| device_names(Some(v), is_device, out)),
+        _ => {}
+    }
+}
+
 /// Extract every plan name from a queueserver-shape `params`:
 /// `params.item.name` (single-add) or every entry of
 /// `params.items[].name` (batch-add). Returning all names lets the
@@ -513,6 +560,10 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn no_devices(_: &str) -> bool {
+        false
+    }
+
     #[test]
     fn permissive_default_allows_everything() {
         // No file configured → enforcement disabled → every method
@@ -520,10 +571,12 @@ mod tests {
         // for non-admin groups.
         let p = Permissions::permissive();
         let pp = json!({});
-        assert!(p.check("queue_item_add", &pp, "primary").is_ok());
-        assert!(p.check("re_pause", &pp, "primary").is_ok());
-        assert!(p.check("manager_kill", &pp, "root").is_ok());
-        assert!(p.check("manager_kill", &pp, "primary").is_ok());
+        assert!(p
+            .check("queue_item_add", &pp, "primary", no_devices)
+            .is_ok());
+        assert!(p.check("re_pause", &pp, "primary", no_devices).is_ok());
+        assert!(p.check("manager_kill", &pp, "root", no_devices).is_ok());
+        assert!(p.check("manager_kill", &pp, "primary", no_devices).is_ok());
     }
 
     #[test]
@@ -540,9 +593,13 @@ mod tests {
         std::fs::write(path.path(), toml).unwrap();
         let p = Permissions::load_from_file(path.path()).unwrap();
         assert_eq!(p.resolve_group(&json!({})), "viewer");
-        assert!(p.check("status", &json!({}), "viewer").is_ok());
-        assert!(p.check("queue_item_add", &json!({}), "viewer").is_err());
-        assert!(p.check("re_pause", &json!({}), "viewer").is_err());
+        assert!(p.check("status", &json!({}), "viewer", no_devices).is_ok());
+        assert!(p
+            .check("queue_item_add", &json!({}), "viewer", no_devices)
+            .is_err());
+        assert!(p
+            .check("re_pause", &json!({}), "viewer", no_devices)
+            .is_err());
     }
 
     #[test]
@@ -558,13 +615,28 @@ mod tests {
         let p = Permissions::load_from_file(path.path()).unwrap();
         let g = "scientist";
         assert!(p
-            .check("queue_item_add", &json!({"item": {"name": "count"}}), g)
+            .check(
+                "queue_item_add",
+                &json!({"item": {"name": "count"}}),
+                g,
+                no_devices
+            )
             .is_ok());
         assert!(p
-            .check("queue_item_add", &json!({"item": {"name": "scan_grid"}}), g)
+            .check(
+                "queue_item_add",
+                &json!({"item": {"name": "scan_grid"}}),
+                g,
+                no_devices
+            )
             .is_ok());
         assert!(p
-            .check("queue_item_add", &json!({"item": {"name": "fly"}}), g)
+            .check(
+                "queue_item_add",
+                &json!({"item": {"name": "fly"}}),
+                g,
+                no_devices
+            )
             .is_err());
     }
 
@@ -607,7 +679,8 @@ mod tests {
             .check(
                 "queue_item_add_batch",
                 &json!({"items": [{"name": "count"}]}),
-                "scientist"
+                "scientist",
+                no_devices
             )
             .is_ok());
 
@@ -616,12 +689,76 @@ mod tests {
             "queue_item_add_batch",
             &json!({"items": [{"name": "count"}, {"name": "fly"}]}),
             "scientist",
+            no_devices,
         );
         assert!(r.is_err(), "expected deny, got {r:?}");
         assert!(
             r.unwrap_err().contains("fly"),
             "error must name the offending plan"
         );
+    }
+
+    /// Every device an item's arguments name is checked against
+    /// `allowed_devices`: `mv`'s motors, `scan`'s and `rel_scan`'s detectors
+    /// and motor, by position or keyword, in a batch too. A string that names
+    /// no device is not a device.
+    #[test]
+    fn device_arguments_must_be_allowed() {
+        let p = load(
+            r#"
+            default_group = "user"
+            [user_groups.user]
+            allowed_plans = [".*"]
+            allowed_devices = ["det1", "m1"]
+        "#,
+        )
+        .unwrap();
+        let is_device = |n: &str| ["det1", "det2", "m1", "m2"].contains(&n);
+        let check = |method: &str, params: Value| p.check(method, &params, "user", is_device);
+        let item = |name: &str, args: Value, kwargs: Value| json!({"item": {"name": name, "args": args, "kwargs": kwargs}});
+        for (method, params, device) in [
+            (
+                "queue_item_execute",
+                item("mv", json!(["m1", 1, "m2", 2]), json!({})),
+                "m2",
+            ),
+            (
+                "queue_item_add",
+                item("scan", json!([["det1", "det2"], "m1", 0, 1, 3]), json!({})),
+                "det2",
+            ),
+            (
+                "queue_item_add",
+                item(
+                    "rel_scan",
+                    json!([["det1"]]),
+                    json!({"motor": "m2", "start": 0, "stop": 1, "num": 3}),
+                ),
+                "m2",
+            ),
+            (
+                "queue_item_update",
+                item("mv", json!(["m2", 1]), json!({})),
+                "m2",
+            ),
+            (
+                "queue_item_add_batch",
+                json!({"items": [{"name": "mv", "args": ["m1", 1]}, {"name": "mv", "args": ["m2", 1]}]}),
+                "m2",
+            ),
+        ] {
+            let e = check(method, params).expect_err(method);
+            assert!(e.contains(&format!("{device:?}")), "{method}: {e}");
+        }
+        assert!(check(
+            "queue_item_add",
+            item(
+                "scan",
+                json!([["det1"], "m1", 0, 1, 3]),
+                json!({"md": {"sample": "m3"}})
+            )
+        )
+        .is_ok());
     }
 
     #[test]
@@ -673,12 +810,13 @@ mod tests {
     #[test]
     fn allowed_methods_admits_listed_methods() {
         let p = load(METHOD_LIST).unwrap();
-        assert!(p.check("status", &json!({}), "gate").is_ok());
+        assert!(p.check("status", &json!({}), "gate", no_devices).is_ok());
         assert!(p
             .check(
                 "queue_item_add",
                 &json!({"item": {"name": "count"}}),
-                "gate"
+                "gate",
+                no_devices
             )
             .is_ok());
     }
@@ -686,28 +824,37 @@ mod tests {
     #[test]
     fn allowed_methods_refuses_unlisted_methods() {
         let p = load(METHOD_LIST).unwrap();
-        let r = p.check("queue_start", &json!({}), "gate");
+        let r = p.check("queue_start", &json!({}), "gate", no_devices);
         assert!(r.unwrap_err().contains("allowed_methods"));
         // Even a method every class rule allows.
-        assert!(p.check("ping", &json!({}), "gate").is_err());
+        assert!(p.check("ping", &json!({}), "gate", no_devices).is_err());
     }
 
     #[test]
     fn allowed_methods_absent_keeps_class_rules() {
         let p = load(METHOD_LIST).unwrap();
-        assert!(p.check("queue_start", &json!({}), "primary").is_ok());
-        assert!(p.check("ping", &json!({}), "primary").is_ok());
-        assert!(p.check("lua_eval", &json!({}), "primary").is_err());
+        assert!(p
+            .check("queue_start", &json!({}), "primary", no_devices)
+            .is_ok());
+        assert!(p.check("ping", &json!({}), "primary", no_devices).is_ok());
+        assert!(p
+            .check("lua_eval", &json!({}), "primary", no_devices)
+            .is_err());
     }
 
     #[test]
     fn allowed_methods_never_widens_the_class_rules() {
         let p = load(METHOD_LIST).unwrap();
         // Listed, but admin-class for a non-admin group.
-        assert!(p.check("lua_eval", &json!({}), "gate").is_err());
+        assert!(p.check("lua_eval", &json!({}), "gate", no_devices).is_err());
         // Listed, but the plan is outside allowed_plans.
         assert!(p
-            .check("queue_item_add", &json!({"item": {"name": "fly"}}), "gate")
+            .check(
+                "queue_item_add",
+                &json!({"item": {"name": "fly"}}),
+                "gate",
+                no_devices
+            )
             .is_err());
     }
 

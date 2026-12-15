@@ -17,7 +17,7 @@ use crate::qs::permissions::Permissions;
 use crate::qs::queue::{ItemResult, PlanQueue};
 use crate::qs::registry::Registry;
 use crate::qs::request_pub::RequestPublisher;
-use crate::qs::state::{EState, EngineState};
+use crate::qs::state::EngineState;
 use crate::qs::task_slot::{QueueTaskSlot, SlotClaim};
 use crate::qs::tasks::TaskTracker;
 use crate::qs::transport::ReqRepSocket;
@@ -244,14 +244,15 @@ impl ServerBuilder {
         let engine = self
             .engine_slot
             .unwrap_or_else(|| Arc::new(Mutex::new(None)));
+        let state = Arc::new(StdMutex::new(EngineState::initial()));
         Ok(Server {
             socket,
             document_sink,
             registry: Arc::new(registry),
             queue: Arc::new(StdMutex::new(PlanQueue::new())),
-            state: Arc::new(StdMutex::new(EngineState::initial())),
+            queue_task: Arc::new(QueueTaskSlot::new(state.clone())),
+            state,
             engine,
-            queue_task: Arc::new(QueueTaskSlot::new()),
             permissions,
             lua_evaluator: self.lua_evaluator,
             task_tracker: Arc::new(TaskTracker::new()),
@@ -475,14 +476,14 @@ fn rep_loop(
     Ok(())
 }
 
-/// Return the manager to idle when the queue worker exits.
+/// Clear what the queue worker leaves behind as it exits; its claim's
+/// release returns the manager to idle.
 /// `disable_autostart` — true on every failure/stop exit (ref:
 /// manager.py:852,1080: a failed/interrupted plan and queue_stop
 /// deactivate autostart); false only on a normal drain to an empty
 /// queue, which keeps autostart armed (manager.py:1085).
-fn idle_out(state: &Arc<StdMutex<EngineState>>, disable_autostart: bool) {
+fn end_queue(state: &Arc<StdMutex<EngineState>>, disable_autostart: bool) {
     let mut s = state.lock().unwrap();
-    s.state = Some(EState::Idle);
     s.current_item = None;
     if disable_autostart {
         s.queue_autostart_enabled = false;
@@ -514,14 +515,14 @@ pub(crate) async fn execute_queue_loop(
         // Honor queue_stop_pending: drain to idle without running the next item.
         if state.lock().unwrap().queue_stop_pending {
             state.lock().unwrap().queue_stop_pending = false;
-            idle_out(&state, true);
+            end_queue(&state, true);
             return;
         }
         let item = queue.lock().unwrap().pop_front();
         let item = match item {
             Some(it) => it,
             None => {
-                idle_out(&state, false);
+                end_queue(&state, false);
                 return;
             }
         };
@@ -538,7 +539,7 @@ pub(crate) async fn execute_queue_loop(
                 let reason = format!("unknown instruction: {}", item.name);
                 let archived = item.with_result(ItemResult::no_run("fail", Some(reason)));
                 queue.lock().unwrap().push_history(archived);
-                idle_out(&state, true);
+                end_queue(&state, true);
                 return;
             }
         }
@@ -555,7 +556,7 @@ pub(crate) async fn execute_queue_loop(
                     .clone()
                     .with_result(ItemResult::no_run("fail", Some("unknown plan".into())));
                 queue.lock().unwrap().push_history(archived);
-                idle_out(&state, true);
+                end_queue(&state, true);
                 return;
             }
         };
@@ -570,7 +571,7 @@ pub(crate) async fn execute_queue_loop(
                     Some(format!("plan build failed: {e}")),
                 ));
                 queue.lock().unwrap().push_history(archived);
-                idle_out(&state, true);
+                end_queue(&state, true);
                 return;
             }
         };
@@ -589,14 +590,14 @@ pub(crate) async fn execute_queue_loop(
         // On an item that did not finish, idle out (matches bluesky
         // behaviour: queue_start halts on error) and deactivate autostart.
         if !item_completed(&exit_status) {
-            idle_out(&state, true);
+            end_queue(&state, true);
             return;
         }
     }
 }
 
-/// Run one plan item through the worker machinery: manager state
-/// (`ExecutingQueue` + running-item fields), the run itself, run bookkeeping
+/// Run one plan item through the worker machinery: the running-item
+/// fields, the run itself, run bookkeeping
 /// (`plans_run` / `plans_failed` / `re_runs`) and the history archive.
 /// Shared by the queue worker and `queue_item_execute` so an immediately
 /// executed item is accounted exactly like a queued one. Returns the exit
@@ -608,11 +609,7 @@ async fn run_plan_item(
     item: &crate::qs::queue::QueuedItem,
     plan: crate::core::plan::Plan,
 ) -> String {
-    {
-        let mut s = state.lock().unwrap();
-        s.state = Some(EState::ExecutingQueue);
-        s.current_item = Some(item.clone());
-    }
+    state.lock().unwrap().current_item = Some(item.clone());
     // Forward the queue item's submitter metadata into the run as per-call
     // md (bluesky's `_metadata_per_call`, the highest-precedence merge
     // layer), so keys the submitter attached land in RunStart. A null
@@ -652,9 +649,6 @@ async fn run_plan_item(
         s.plans_run += 1;
         s.current_run_uid = run_uid.clone();
         s.current_item = None;
-        // A pause requested of this run ends with it: the engine resets its
-        // own pause flags when the next run starts.
-        s.pause_pending = false;
         if let Some(uid) = &run_uid {
             // Mark any prior entry for this uid as closed (shouldn't happen, but safe).
             for entry in s.re_runs.iter_mut() {
@@ -700,7 +694,7 @@ pub(crate) async fn execute_single_item(
     // A failed/interrupted item deactivates autostart, same as a queued
     // plan (ref: manager.py:852 — the plan-state path is shared between
     // queued and immediate execution).
-    idle_out(&state, !item_completed(&exit_status));
+    end_queue(&state, !item_completed(&exit_status));
 }
 
 #[cfg(test)]
@@ -711,6 +705,7 @@ mod tests {
     use crate::event_model::Document;
     use crate::qs::queue::QueuedItem;
     use crate::qs::registry::PlanFactory;
+    use crate::qs::state::EState;
     use serde_json::json;
     use std::collections::HashMap;
 
@@ -747,11 +742,18 @@ mod tests {
         item.meta = json!({ "purpose": "alignment", "operator": "sang" });
         queue.lock().unwrap().push_back(item);
 
-        let state = Arc::new(StdMutex::new(EngineState::default()));
-        let slot = Arc::new(QueueTaskSlot::new());
-        let claim = slot.claim().expect("fresh slot");
-        execute_queue_loop(re.clone(), registry, queue, state, claim).await;
-        assert!(!slot.is_active(), "worker exit must release the slot");
+        let state = Arc::new(StdMutex::new(EngineState {
+            state: Some(EState::Idle),
+            ..Default::default()
+        }));
+        let slot = Arc::new(QueueTaskSlot::new(state.clone()));
+        let claim = slot.claim(EState::ExecutingQueue).expect("fresh slot");
+        execute_queue_loop(re.clone(), registry, queue, state.clone(), claim).await;
+        assert_eq!(
+            state.lock().unwrap().state,
+            Some(EState::Idle),
+            "worker exit must release the slot"
+        );
 
         let seen = seen.lock().unwrap();
         assert_eq!(seen.len(), 1, "exactly one run opened");

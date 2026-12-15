@@ -49,9 +49,12 @@ use std::sync::Arc;
 
 use bsrs::core::msg::{LocatableObj, MovableObj, ReadableObj};
 use bsrs::engine::md_file::default_path as default_md_path;
+use bsrs::engine::RunEngine;
 use bsrs::host::checkpoint_store::{default_path as default_ckpt_path, JsonlCheckpointStore};
 use bsrs::host::manager_lua::ManagerLuaState;
-use bsrs::qs::{PersistMetadata, Registry, Server};
+#[cfg(test)]
+use bsrs::qs::ServerShutdown;
+use bsrs::qs::{EnvironmentHook, PersistMetadata, Registry, Server, ServerBuilder};
 use clap::Parser;
 use tokio::sync::Mutex as TMutex;
 
@@ -79,6 +82,64 @@ struct Args {
     /// named after `--control`, so no two daemons share one by default.
     #[arg(long)]
     metadata: Option<std::path::PathBuf>,
+
+    /// Optional request PUB address. Every request the permission check
+    /// admits is published there (topic `QS_Request`; method, params
+    /// without credentials, api_key fingerprint, group, outcome).
+    #[arg(long)]
+    requests: Option<String>,
+
+    /// Optional path to a permissions.toml file that gates JSON-RPC
+    /// methods by user group. Without this flag, the server runs
+    /// permissive — every method is allowed for every caller.
+    /// Callers identify themselves by `params.api_key`.
+    #[arg(long)]
+    permissions: Option<std::path::PathBuf>,
+
+    /// Record every environment's interruptions (pause, resume, suspend)
+    /// in an `interruptions` event stream: bluesky's
+    /// `RE.record_interruptions = True`.
+    #[arg(long)]
+    record_interruptions: bool,
+}
+
+/// What each environment this daemon opens is given before it serves.
+struct Prepare {
+    md: PersistMetadata,
+    record_interruptions: bool,
+}
+
+#[async_trait::async_trait]
+impl EnvironmentHook for Prepare {
+    async fn environment_opened(&self, re: &Arc<RunEngine>) -> bsrs::core::error::Result<()> {
+        self.md.environment_opened(re).await?;
+        re.set_record_interruptions(self.record_interruptions);
+        Ok(())
+    }
+}
+
+/// The server `args` asks for, over `reg`, with `RE.md` kept beside the
+/// checkpoint journal `ckpt_path` unless `--metadata` names a file.
+fn server_builder(args: &Args, reg: Registry, ckpt_path: &std::path::Path) -> ServerBuilder {
+    let md = args
+        .metadata
+        .clone()
+        .unwrap_or_else(|| default_md_path(ckpt_path, &args.control));
+    let mut sb = Server::builder()
+        .control_address(&args.control)
+        .document_address(&args.documents)
+        .registry(reg)
+        .environment_hook(Arc::new(Prepare {
+            md: PersistMetadata(md),
+            record_interruptions: args.record_interruptions,
+        }));
+    if let Some(addr) = &args.requests {
+        sb = sb.request_address(addr);
+    }
+    if let Some(path) = &args.permissions {
+        sb = sb.permissions_path(path.clone());
+    }
+    sb
 }
 
 fn main() {
@@ -199,18 +260,10 @@ async fn run(args: Args) -> i32 {
     let ckpt_store = Arc::new(JsonlCheckpointStore::new(ckpt_path.clone()));
     let ckpt_hook = ckpt_store.into_hook();
 
-    let server = match Server::builder()
-        .control_address(&args.control)
-        .document_address(&args.documents)
-        .registry(reg)
+    let server = match server_builder(&args, reg, &ckpt_path)
         .engine_slot(engine_slot)
         .lua_evaluator(evaluator)
         .checkpoint_hook(ckpt_hook)
-        .environment_hook(Arc::new(PersistMetadata(
-            args.metadata
-                .clone()
-                .unwrap_or_else(|| default_md_path(&ckpt_path, &args.control)),
-        )))
         .build()
     {
         Ok(s) => s,
@@ -231,11 +284,156 @@ async fn run(args: Args) -> i32 {
         "mini-beamline-qs listening:\n  control:   {}\n  documents: {}",
         args.control, args.documents
     );
+    if let Some(addr) = server.request_endpoint() {
+        println!("  requests:  {addr}");
+    }
     match server.run_async().await {
         Ok(()) => 0,
         Err(e) => {
             eprintln!("mini-beamline-qs: {e}");
             1
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use omq::blocking::Socket;
+    use omq::{Message, Options, SocketType};
+    use serde_json::{json, Value};
+
+    use super::*;
+
+    const T: Duration = Duration::from_secs(3);
+
+    /// The command line `flags`, on free ports.
+    fn args(flags: &[&str]) -> Args {
+        let mut line = vec![
+            "mini-beamline-qs",
+            "--control",
+            "tcp://127.0.0.1:*",
+            "--documents",
+            "tcp://127.0.0.1:*",
+        ];
+        line.extend(flags);
+        Args::try_parse_from(line).unwrap()
+    }
+
+    /// The server `flags` asks for, over no devices.
+    fn start(flags: &[&str], dir: &std::path::Path) -> (Server, ServerShutdown) {
+        let server = server_builder(&args(flags), Registry::new(), &dir.join("ckpt.jsonl"))
+            .build()
+            .unwrap();
+        let shutdown = server.shutdown_handle();
+        (server, shutdown)
+    }
+
+    fn run(server: Server) {
+        tokio::spawn(async move {
+            let _ = server.run_async().await;
+        });
+    }
+
+    fn rpc(req: &Socket, method: &str, params: Value) -> Value {
+        let body = json!({"method": method, "params": params});
+        req.send_timeout(Message::single(serde_json::to_vec(&body).unwrap()), T)
+            .unwrap();
+        let reply = req.recv_timeout(T).unwrap();
+        serde_json::from_slice(reply.part_slice(0).unwrap()).unwrap()
+    }
+
+    fn connect(kind: SocketType, at: &str) -> Socket {
+        let socket = omq::Context::new().blocking_socket(kind, Options::default());
+        socket.connect(at).unwrap();
+        socket
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn requests_publishes_each_admitted_request_only_when_given() {
+        let dir = tempfile::tempdir().unwrap();
+        let (server, shutdown) = start(&[], dir.path());
+        assert_eq!(server.request_endpoint(), None);
+        drop((server, shutdown));
+
+        let (server, shutdown) = start(&["--requests", "tcp://127.0.0.1:*"], dir.path());
+        let at = server.request_endpoint().expect("bound").to_owned();
+        run(server);
+        let req = connect(SocketType::Req, shutdown.control_endpoint());
+        let sub = omq::Context::new().blocking_socket(SocketType::Sub, Options::default());
+        sub.subscribe(bsrs::qs::REQUEST_TOPIC.as_bytes()).unwrap();
+        sub.connect(at.as_str()).unwrap();
+        // A PUB drops messages until the subscription lands.
+        let published = (0..25).find_map(|_| {
+            rpc(&req, "status", json!({}));
+            sub.recv_timeout(Duration::from_millis(200)).ok()
+        });
+        let m = published.expect("a request is published");
+        let m: Value = serde_json::from_slice(m.part_slice(1).unwrap()).unwrap();
+        assert_eq!(m["method"], "status");
+        shutdown.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn permissions_admits_a_write_only_with_its_groups_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("permissions.toml");
+        let toml = r#"
+            default_group = "viewer"
+            [user_groups.viewer]
+            read_only = true
+            [user_groups.gate]
+            allowed_plans = [".*"]
+            allowed_devices = [".*"]
+            [api_keys]
+            "gate-key" = "gate"
+        "#;
+        std::fs::write(&file, toml).unwrap();
+        let file = file.to_str().unwrap();
+        for (flags, anyone, keyed) in [
+            (&[][..], true, true),
+            (&["--permissions", file][..], false, true),
+        ] {
+            let (server, shutdown) = start(flags, dir.path());
+            run(server);
+            let req = connect(SocketType::Req, shutdown.control_endpoint());
+            let r = rpc(&req, "queue_clear", json!({}));
+            assert_eq!(r["success"], anyone, "{flags:?}: {r}");
+            let r = rpc(&req, "queue_clear", json!({"api_key": "gate-key"}));
+            assert_eq!(r["success"], keyed, "{flags:?}: {r}");
+            shutdown.shutdown();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn record_interruptions_holds_for_every_environment_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        for (flags, recorded) in [(&[][..], false), (&["--record-interruptions"][..], true)] {
+            let slot = Arc::new(TMutex::new(None));
+            let ckpt = dir.path().join("ckpt.jsonl");
+            let server = server_builder(&args(flags), Registry::new(), &ckpt)
+                .engine_slot(slot.clone())
+                .build()
+                .unwrap();
+            let shutdown = server.shutdown_handle();
+            run(server);
+            let req = connect(SocketType::Req, shutdown.control_endpoint());
+            for _ in 0..2 {
+                assert_eq!(rpc(&req, "environment_open", json!({}))["success"], true);
+                let re = loop {
+                    if let Some(re) = slot.lock().await.clone() {
+                        break re;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                };
+                assert_eq!(re.record_interruptions_enabled(), recorded, "{flags:?}");
+                assert_eq!(rpc(&req, "environment_close", json!({}))["success"], true);
+                while slot.lock().await.is_some() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+            shutdown.shutdown();
         }
     }
 }

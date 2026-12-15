@@ -44,6 +44,19 @@ enum TopCmd {
     /// Fused local Lua REPL + bsrs-qs server on one shared `RunEngine`.
     /// The local prompt and remote queueserver clients drive the same
     /// engine, queue, and devices. Environment is pre-opened at startup.
+    ///
+    /// Prompt input, `--init` and `:script` run on the console's own
+    /// server as `lua_eval`, through the permission check and onto the
+    /// request stream, so for staff at the prompt:
+    ///
+    /// - globals are shared with remote `lua_eval` cells;
+    ///
+    /// - `print` output appears when the cell ends, not as it runs;
+    ///
+    /// - with `--permissions`, `--api-key` (or `BSRS_QS_API_KEY`) must
+    ///   name an admin group;
+    ///
+    /// - a queue cannot start while a prompt cell runs.
     Console(console::ConsoleArgs),
     /// Validate the local environment for running bsrs: tokio,
     /// EPICS env vars, optional Tiled / Kafka reachability.
