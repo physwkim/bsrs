@@ -3131,6 +3131,32 @@ async fn run_async_with_per_call_md_lands_in_runstart() {
     );
 }
 
+/// The start document makes its own `uid` and `time`: md naming either is
+/// refused before the document goes out, as bluesky's `compose_run`
+/// (`dict(uid=uid, time=time, **metadata)`) refuses it.
+#[tokio::test]
+async fn md_cannot_name_the_start_documents_uid_or_time() {
+    for key in ["uid", "time"] {
+        let sink = Arc::new(CapturingSink::new());
+        let re = RunEngine::new(vec![sink.clone() as Arc<dyn DocumentSink>]);
+        let mut md = std::collections::HashMap::new();
+        md.insert(key.into(), Value::from("from-md"));
+        let opts = bsrs::engine::RunOptions { md, subs: vec![] };
+        let r = re.run_async_with(one_count_plan(), opts).await;
+        let refused = match &r {
+            Err(e) => e.to_string(),
+            Ok(r) => r.reason.clone(),
+        };
+        assert!(refused.contains(key), "{key}: {r:?}");
+        let docs = sink.snapshot().await;
+        assert!(
+            !docs.iter().any(|d| matches!(d, Document::Start(_))),
+            "{key}: a start document went out"
+        );
+        re.run_async(one_count_plan()).await.unwrap();
+    }
+}
+
 #[tokio::test]
 async fn per_call_md_wins_over_per_run_open_run_extra() {
     // bluesky ChainMap precedence (run_engine.py:1861-1870): the operator's
