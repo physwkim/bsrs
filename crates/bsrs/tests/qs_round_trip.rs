@@ -2273,6 +2273,57 @@ async fn re_pause_pauses_a_plan_a_task_runs() {
     tokio::time::sleep(Duration::from_millis(300)).await;
 }
 
+/// After `environment_close` and `environment_open`, a cell drives the
+/// reopened engine, the one status and `re_abort` see, in fresh globals.
+#[cfg(feature = "host")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cell_after_a_reopen_drives_the_reopened_engine() {
+    let shutdown = spawn_lua_server(Registry::new());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let req = req_socket(shutdown.control_endpoint());
+    open_environment(&req).await;
+    let r = rpc(&req, "lua_eval", json!({"source": "x = 41"}));
+    assert_eq!(r["success"], true, "{r}");
+    until_idle(&req).await;
+    let r = rpc(&req, "environment_close", json!({}));
+    assert_eq!(r["success"], true, "{r}");
+    poll(&req, "status", json!({}), |s| {
+        s["worker_environment_exists"] == false
+    })
+    .await;
+    open_environment(&req).await;
+
+    let source = "function slow()
+            coroutine.yield(msg.open_run())
+            for i = 1, 200 do
+                coroutine.yield(msg.checkpoint())
+                coroutine.yield(msg.sleep(0.02))
+            end
+            coroutine.yield(msg.close_run())
+        end
+        RE:run(plan(slow))";
+    let r = rpc(&req, "lua_eval", json!({ "source": source }));
+    let uid = r["task_uid"].as_str().expect("task_uid").to_owned();
+    poll(&req, "status", json!({}), |s| s["re_state"] == "running").await;
+    let r = rpc(&req, "re_abort", json!({}));
+    assert_eq!(r["success"], true, "{r}");
+    poll(&req, "task_result", json!({"task_uid": uid}), |r| {
+        r["status"] != "running"
+    })
+    .await;
+    until_idle(&req).await;
+
+    let r = rpc(&req, "lua_eval", json!({"source": "x"}));
+    let uid = r["task_uid"].as_str().expect("task_uid").to_owned();
+    let r = poll(&req, "task_result", json!({"task_uid": uid}), |r| {
+        r["status"] == "completed"
+    })
+    .await;
+    assert_eq!(r["result"]["return_value"], "nil", "{r}");
+    shutdown.shutdown();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+}
+
 /// With no cell running, an interrupt hits nothing and is refused, asked
 /// with `interrupt_task` or not.
 #[cfg(feature = "host")]

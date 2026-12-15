@@ -14,11 +14,12 @@
 //!
 //! ## Lifecycle
 //!
-//! The Lua state is built lazily on the first `eval()` call. We
-//! consult `engine_slot` then; if no engine is open, the eval fails
-//! with a clear message. Once built, the Lua state persists for the
-//! lifetime of the daemon process — globals set by previous evals
-//! survive across calls.
+//! Each eval runs in a Lua state built for the engine `engine_slot` holds
+//! then; with no engine open, the eval fails with a clear message. Globals
+//! survive across evals on one engine. An environment reopened with
+//! another engine gets a fresh state, as bluesky-queueserver's
+//! `environment_open` starts a fresh worker (manager.py
+//! `_start_re_worker_task`).
 //!
 //! ## Aborting in-flight evals
 //!
@@ -53,14 +54,13 @@ use crate::host::lua_env::{build_lua, LuaDevice};
 
 /// Daemon-side Lua bridge.
 pub struct ManagerLuaState {
-    /// Built lazily on first eval (needs an open engine). Held
-    /// behind a `std::sync::Mutex` (not tokio's) so we can move the
-    /// `Arc` into a `spawn_blocking` task — eval is sync work and
-    /// often calls back into `bsrs_runtime().block_on(...)`,
-    /// which deadlocks / panics from a tokio async context.
-    lua: Arc<StdMutex<Option<Lua>>>,
-    /// Engine slot — populated by `environment_open`. We snapshot
-    /// the Arc on lazy build.
+    /// Built on the first eval against an engine. Held behind a
+    /// `std::sync::Mutex` (not tokio's) so we can move the `Arc` into a
+    /// `spawn_blocking` task — eval is sync work and often calls back
+    /// into `bsrs_runtime().block_on(...)`, which deadlocks / panics
+    /// from a tokio async context.
+    lua: Arc<StdMutex<Option<EngineLua>>>,
+    /// Engine slot — populated by `environment_open`.
     engine_slot: Arc<TMutex<Option<Arc<RunEngine>>>>,
     /// Read-only registry view; devices published as Lua globals.
     registry: Arc<Registry>,
@@ -176,6 +176,12 @@ impl Drop for Running {
     }
 }
 
+/// A Lua state and the engine its `RE` is.
+struct EngineLua {
+    re: Arc<RunEngine>,
+    lua: Lua,
+}
+
 impl ManagerLuaState {
     /// Build a state bound to the given engine slot + registry.
     /// Building does no I/O; the actual mlua state is constructed on
@@ -280,57 +286,41 @@ fn lock_recover<T>(m: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
 #[async_trait]
 impl LuaEvaluator for ManagerLuaState {
     async fn eval_cell(&self, source: &str, meta: HashMap<String, Value>) -> EvalResult {
-        // Lazy-build the Lua state if it doesn't exist yet. We need
-        // to do this on the async side because we lock the engine
-        // slot (a tokio mutex).
-        if lock_recover(&self.lua).is_none() {
-            let re = match self.engine_slot.lock().await.as_ref() {
-                Some(e) => e.clone(),
-                None => {
-                    return EvalResult {
-                        stdout: String::new(),
-                        return_value: None,
-                        error: Some(
-                            "lua_eval: environment not open. Call \
-                             environment_open first."
-                                .into(),
-                        ),
-                    };
-                }
+        let Some(re) = self.engine_slot.lock().await.clone() else {
+            return EvalResult {
+                stdout: String::new(),
+                return_value: None,
+                error: Some(
+                    "lua_eval: environment not open. Call \
+                     environment_open first."
+                        .into(),
+                ),
             };
-            match Self::build_state(re, &self.registry, self.interrupt.clone()) {
-                Ok(l) => *lock_recover(&self.lua) = Some(l),
-                Err(e) => {
-                    return EvalResult {
-                        stdout: String::new(),
-                        return_value: None,
-                        error: Some(format!("lua_eval: build state: {e}")),
-                    };
-                }
-            }
-        }
+        };
 
         // Run the sync eval on a blocking thread. Lua callbacks may
         // call `bsrs_runtime().block_on(...)` (RE:run, motor:set,
         // etc.) which would deadlock if executed on a tokio worker.
         let lua = self.lua.clone();
+        let registry = self.registry.clone();
         let interrupt = self.interrupt.clone();
         let src = source.to_string();
         tokio::task::spawn_blocking(move || {
             let mut g = lock_recover(&lua);
-            let lua_ref = match g.as_mut() {
-                Some(l) => l,
-                None => {
-                    // Should not happen — the lazy-init above ran in
-                    // the async path. If we somehow get here, surface
-                    // a clean error rather than panicking.
-                    return EvalResult {
-                        stdout: String::new(),
-                        return_value: None,
-                        error: Some("lua_eval: state vanished between init and eval".into()),
-                    };
-                }
+            let state = match g.take() {
+                Some(state) if Arc::ptr_eq(&state.re, &re) => state,
+                _ => match Self::build_state(re.clone(), &registry, interrupt.clone()) {
+                    Ok(lua) => EngineLua { re, lua },
+                    Err(e) => {
+                        return EvalResult {
+                            stdout: String::new(),
+                            return_value: None,
+                            error: Some(format!("lua_eval: build state: {e}")),
+                        };
+                    }
+                },
             };
+            let lua_ref = &g.insert(state).lua;
             let running = interrupt.enter();
             lua_ref.set_app_data(CellMeta(meta));
             let r = eval_in(lua_ref, &src);
@@ -610,6 +600,26 @@ RE:run_async_with(plan(one), {md = {gate_token = "mine", sample = "s1"}})
             .expect("a start");
         assert_eq!(start.extra["gate_token"], "T-1");
         assert_eq!(start.extra["sample"], "s1");
+    }
+
+    /// A cell runs in a state whose `RE` is the engine the slot holds now:
+    /// after a reopen, the new engine and fresh globals.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reopened_environment_gets_a_state_on_its_engine() {
+        let (slot, state) = fresh_state();
+        let first = Arc::new(crate::callbacks::CapturingSink::new());
+        *slot.lock().await = Some(engine_with(&first));
+        let r = state.eval("x = 41").await;
+        assert!(r.error.is_none(), "{r:?}");
+        *slot.lock().await = None;
+        let second = Arc::new(crate::callbacks::CapturingSink::new());
+        *slot.lock().await = Some(engine_with(&second));
+        let r = state.eval(TWO_RUNS).await;
+        assert!(r.error.is_none(), "{r:?}");
+        assert_eq!(tokens(&first).await.len(), 0);
+        assert_eq!(tokens(&second).await.len(), 2);
+        let r = state.eval("x").await;
+        assert_eq!(r.return_value.as_deref(), Some("nil"), "{r:?}");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
