@@ -2465,6 +2465,57 @@ async fn rbac_admin_task_result_blocked_for_non_admin() {
     tokio::time::sleep(Duration::from_millis(300)).await;
 }
 
+/// A plan item naming a device outside the group's `allowed_devices` is
+/// refused at the gate, before the item runs or is queued.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_item_may_name_only_allowed_devices() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("permissions.toml");
+    std::fs::write(
+        &path,
+        r#"
+        default_group = "user"
+        [user_groups.user]
+        allowed_plans = [".*"]
+        allowed_devices = ["m1"]
+    "#,
+    )
+    .unwrap();
+    let mut reg = Registry::new();
+    for name in ["m1", "m2"] {
+        reg.register_positioner(name, Arc::new(SoftMotor::new(name, Some(0.0))));
+    }
+    reg.register_plan_mv("mv");
+    let shutdown = spawn_server_with_perms(reg, path);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let req = req_socket(shutdown.control_endpoint());
+    open_env(&req);
+
+    for method in ["queue_item_execute", "queue_item_add"] {
+        let r = rpc(
+            &req,
+            method,
+            json!({"item": {"name": "mv", "args": ["m2", 1.0]}}),
+        );
+        assert_eq!(r["success"], false, "{method}: {r}");
+        assert!(
+            r["msg"].as_str().unwrap().contains("\"m2\""),
+            "{method}: {r}"
+        );
+    }
+    let q = rpc(&req, "queue_get", json!({}));
+    assert_eq!(q["items"], json!([]), "{q}");
+    let r = rpc(
+        &req,
+        "queue_item_execute",
+        json!({"item": {"name": "mv", "args": ["m1", 1.0]}}),
+    );
+    assert_eq!(r["success"], true, "{r}");
+
+    shutdown.shutdown();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+}
+
 /// `kernel_interrupt` takes the API key as every method does: the gate
 /// reads it, and the method never sees it as one of its parameters.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

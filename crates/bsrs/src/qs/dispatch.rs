@@ -55,7 +55,9 @@ pub(crate) fn dispatch(
 
     // RBAC gate: classify the method and check the caller's group.
     let group = permissions.resolve_group(&req.params);
-    if let Err(reason) = permissions.check(&req.method, &req.params, &group) {
+    if let Err(reason) = permissions.check(&req.method, &req.params, &group, |name| {
+        registry.has_device(name)
+    }) {
         #[cfg(feature = "metrics")]
         crate::qs::metrics::rpc_error(&req.method);
         return err(reason);

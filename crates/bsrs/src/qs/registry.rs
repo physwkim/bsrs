@@ -547,6 +547,12 @@ impl Registry {
             && self.lua_exposed.keys().all(|name| self.has_role(name))
     }
 
+    /// Whether `name` is a registered device, under a role or for its Lua
+    /// methods alone: one [`Registry::device_names`] lists.
+    pub fn has_device(&self, name: &str) -> bool {
+        self.has_role(name) || self.lua_exposed.contains_key(name)
+    }
+
     /// Whether `name` is registered under any role, not only for its Lua
     /// methods.
     fn has_role(&self, name: &str) -> bool {
