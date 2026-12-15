@@ -16,6 +16,8 @@ pub enum EState {
     Idle,
     /// A plan is executing.
     ExecutingQueue,
+    /// A task (`lua_eval`, `function_execute`) is executing.
+    ExecutingTask,
     /// Engine paused.
     Paused,
     /// Abort requested, plan winding down.
@@ -35,6 +37,7 @@ impl EState {
             EState::EnvironmentClosed => "environment_closed",
             EState::Idle => "idle",
             EState::ExecutingQueue => "executing_queue",
+            EState::ExecutingTask => "executing_task",
             EState::Paused => "paused",
             EState::Aborting => "aborting",
             EState::CreatingEnvironment => "creating_environment",
@@ -190,8 +193,6 @@ pub struct EngineState {
     pub queue_stop_pending: bool,
     /// `re_pause` accepted but the plan has not yet reached a checkpoint.
     pub pause_pending: bool,
-    /// Count of background tasks (lua_eval) currently executing.
-    pub worker_background_tasks: u64,
     /// Whether `queue_autostart` is enabled.
     pub queue_autostart_enabled: bool,
     /// Queue execution mode (`{"loop": false}` etc.).
@@ -214,7 +215,6 @@ impl Default for EngineState {
             re_metadata: HashMap::new(),
             queue_stop_pending: false,
             pause_pending: false,
-            worker_background_tasks: 0,
             queue_autostart_enabled: false,
             queue_mode: HashMap::from([("loop".into(), serde_json::Value::Bool(false))]),
             lock: LockInfo::unlocked(),

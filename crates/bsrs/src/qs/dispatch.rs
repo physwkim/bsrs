@@ -24,7 +24,7 @@ use crate::qs::queue::{PlanQueue, QueuedItem};
 use crate::qs::registry::Registry;
 use crate::qs::request_pub::RequestPublisher;
 use crate::qs::state::{EState, EngineState};
-use crate::qs::task_slot::QueueTaskSlot;
+use crate::qs::task_slot::{QueueTaskSlot, SlotClaim};
 use crate::qs::tasks::TaskTracker;
 
 /// Top-level dispatch entry. Returns a flat bluesky-queueserver response dict.
@@ -204,8 +204,8 @@ fn dispatch_admitted(
             }
             r
         }
-        "environment_close" => env_close(&state, &engine, rt, &queue_task),
-        "environment_destroy" => env_destroy(&state, &engine, &queue_task, rt),
+        "environment_close" => env_close(&state, &engine, rt),
+        "environment_destroy" => env_destroy(&state, &engine, &queue_task, &lua_evaluator, rt),
         "environment_update" => json!({"success": true, "msg": ""}),
 
         // -- queue contents -----------------------------------------------
@@ -419,12 +419,14 @@ fn dispatch_admitted(
                          (use `bsrs qs-manager` rather than a custom build)");
                 }
             };
+            let claim = match claim_task(&queue_task) {
+                Ok(c) => c,
+                Err(e) => return e,
+            };
             let task_uid = uuid::Uuid::new_v4().to_string();
             task_tracker.start(&task_uid, "lua_eval");
             let tracker = task_tracker.clone();
             let uid_for_task = task_uid.clone();
-            let state_for_task = state.clone();
-            state.lock().unwrap().worker_background_tasks += 1;
             rt.spawn(async move {
                 // Catch panics from the eval future so a fault
                 // (mlua bug, OOM, etc.) doesn't leave the task
@@ -444,9 +446,8 @@ fn dispatch_admitted(
                         }
                     }
                 };
+                drop(claim);
                 tracker.complete(&uid_for_task, result);
-                let mut st = state_for_task.lock().unwrap();
-                st.worker_background_tasks = st.worker_background_tasks.saturating_sub(1);
             });
             json!({"success": true, "msg": "", "task_uid": task_uid})
         }
@@ -474,7 +475,7 @@ fn dispatch_admitted(
 
         // -- function_execute (ref: manager.py:2992) ----------------------
         "function_execute" => {
-            function_execute(rt, &req.params, &lua_evaluator, &task_tracker, &state)
+            function_execute(rt, &req.params, &lua_evaluator, &task_tracker, &queue_task)
         }
         "kernel_interrupt" => kernel_interrupt(rt, &req.params, &lua_evaluator, &state, &engine),
 
@@ -588,7 +589,7 @@ fn function_execute(
     params: &Value,
     lua_evaluator: &Option<Arc<dyn LuaEvaluator>>,
     task_tracker: &Arc<TaskTracker>,
-    state: &Arc<StdMutex<EngineState>>,
+    queue_task: &Arc<QueueTaskSlot>,
 ) -> Value {
     let item = match params.get("item") {
         Some(i) => i.clone(),
@@ -642,13 +643,15 @@ fn function_execute(
         );
     }
 
+    let claim = match claim_task(queue_task) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
     let src = lua_source_for_function(&name, &args, &kwargs);
     let task_uid = uuid::Uuid::new_v4().to_string();
     task_tracker.start(&task_uid, "function_execute");
     let tracker = task_tracker.clone();
     let uid_for_task = task_uid.clone();
-    let state_for_task = state.clone();
-    state.lock().unwrap().worker_background_tasks += 1;
     rt.spawn(async move {
         use futures::FutureExt;
         let result = match std::panic::AssertUnwindSafe(ev.eval_cell(&src, meta))
@@ -671,9 +674,8 @@ fn function_execute(
                 }
             }
         };
+        drop(claim);
         tracker.complete(&uid_for_task, result);
-        let mut st = state_for_task.lock().unwrap();
-        st.worker_background_tasks = st.worker_background_tasks.saturating_sub(1);
     });
 
     json!({
@@ -682,6 +684,21 @@ fn function_execute(
         "item": returned_item,
         "task_uid": task_uid,
     })
+}
+
+/// Claim the manager for a task, as bluesky-queueserver starts a task only
+/// from idle (manager.py `_environment_upload_script`).
+fn claim_task(queue_task: &Arc<QueueTaskSlot>) -> Result<SlotClaim, Value> {
+    queue_task.claim(EState::ExecutingTask).map_err(|st| {
+        err(format!(
+            "Failed to start the task: RE Manager must be in idle state. Current state: '{}'",
+            manager_state_name(st)
+        ))
+    })
+}
+
+fn manager_state_name(st: Option<EState>) -> &'static str {
+    st.map_or("environment_closed", |s| s.as_str())
 }
 
 fn panic_payload_message(p: Box<dyn std::any::Any + Send>) -> String {
@@ -821,7 +838,8 @@ fn status_response(
         "queue_stop_pending": st.queue_stop_pending,
         // A landed pause is no longer pending.
         "pause_pending": st.pause_pending && !paused_mid_run,
-        "worker_background_tasks": st.worker_background_tasks,
+        // Every task runs in the foreground, as `executing_task`.
+        "worker_background_tasks": 0,
         // Every registered device is simulated; a bsrs extension.
         "devices_simulated": registry.devices_simulated(),
         "queue_autostart_enabled": st.queue_autostart_enabled,
@@ -880,7 +898,6 @@ fn env_close(
     state: &Arc<StdMutex<EngineState>>,
     engine: &Arc<Mutex<Option<Arc<RunEngine>>>>,
     rt: &tokio::runtime::Handle,
-    queue_task: &Arc<QueueTaskSlot>,
 ) -> Value {
     let mut e = rt.block_on(engine.lock());
     let re = match e.as_ref() {
@@ -888,16 +905,17 @@ fn env_close(
         None => return err("no environment"),
     };
     // Orderly close succeeds only when nothing is executing (ref:
-    // manager.py:2888 "The command is rejected if a plan is running").
-    // Two owners can be executing on this engine: the engine itself
-    // (queue worker, single-item execute, or a local console run) and
-    // the queue-worker task between items. environment_destroy is the
-    // forced path.
-    if re.state() != crate::engine::EngineRunState::Idle || queue_task.is_active() {
-        return err(
-            "cannot close the environment while a plan or the queue is running \
+    // manager.py:583, refused unless the manager is idle). Two owners can
+    // be executing on this engine: the manager (queue worker, single-item
+    // execute, a task) and the engine itself (a local console run).
+    // environment_destroy is the forced path.
+    let manager = state.lock().unwrap().state;
+    if manager != Some(EState::Idle) || re.state() != crate::engine::EngineRunState::Idle {
+        return err(format!(
+            "cannot close the environment while the manager is '{}' or a plan is running \
              (use environment_destroy to force)",
-        );
+            manager_state_name(manager)
+        ));
     }
     // Set transitional state (ref: manager.py:591 MState.CLOSING_ENVIRONMENT).
     state.lock().unwrap().state = Some(EState::ClosingEnvironment);
@@ -910,6 +928,7 @@ fn env_destroy(
     state: &Arc<StdMutex<EngineState>>,
     engine: &Arc<Mutex<Option<Arc<RunEngine>>>>,
     queue_task: &Arc<QueueTaskSlot>,
+    lua_evaluator: &Option<Arc<dyn LuaEvaluator>>,
     rt: &tokio::runtime::Handle,
 ) -> Value {
     // Validate before mutating anything: with no environment there is
@@ -918,9 +937,13 @@ fn env_destroy(
     if e.is_none() {
         return err("no environment");
     }
-    // Force-abort any running queue task before dropping the engine.
+    // Force-abort any running queue task before dropping the engine, and
+    // end the running task's cell: its claim is revoked with the slot.
     if let Some(h) = queue_task.take() {
         h.abort();
+    }
+    if let Some(ev) = lua_evaluator {
+        ev.interrupt();
     }
     // Set transitional state (ref: manager.py:660 MState.DESTROYING_ENVIRONMENT).
     state.lock().unwrap().state = Some(EState::DestroyingEnvironment);
@@ -1521,16 +1544,14 @@ fn queue_item_execute(
     drop(e_guard);
     // Immediate execution starts only from idle (ref: manager.py:2747 "The
     // request fails if item execution can not be started immediately").
-    let cur_state = state.lock().unwrap().state;
-    if cur_state != Some(EState::Idle) {
-        return err(format!("cannot execute item in state {cur_state:?}"));
-    }
-    // The slot claim is the synchronous gate: the manager state only
-    // flips to ExecutingQueue inside the worker, so back-to-back start
-    // requests can both see Idle — but only one can claim the slot.
-    let claim = match queue_task.claim() {
-        Some(c) => c,
-        None => return err("cannot execute item: a queue worker is already running"),
+    let claim = match queue_task.claim(EState::ExecutingQueue) {
+        Ok(c) => c,
+        Err(st) => {
+            return err(format!(
+                "cannot execute item in state '{}'",
+                manager_state_name(st)
+            ))
+        }
     };
     let generation = claim.generation();
     queued.user = params
@@ -1579,16 +1600,14 @@ fn queue_start(
         None => return err("environment not open"),
     };
     drop(e_guard);
-    let cur_state = state.lock().unwrap().state;
-    if cur_state != Some(EState::Idle) {
-        return err(format!("cannot start in state {cur_state:?}"));
-    }
-    // The slot claim is the synchronous gate: the manager state only
-    // flips to ExecutingQueue inside the worker, so back-to-back start
-    // requests can both see Idle — but only one can claim the slot.
-    let claim = match queue_task.claim() {
-        Some(c) => c,
-        None => return err("cannot start: a queue worker is already running"),
+    let claim = match queue_task.claim(EState::ExecutingQueue) {
+        Ok(c) => c,
+        Err(st) => {
+            return err(format!(
+                "cannot start in state '{}'",
+                manager_state_name(st)
+            ))
+        }
     };
     let generation = claim.generation();
     // rt.spawn (not tokio::spawn): dispatch runs on the plain rep thread,
