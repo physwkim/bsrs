@@ -1,13 +1,10 @@
 //! Fused-console wiring: the `bsrs console` mode pre-opens the environment at
 //! startup (seeding the shared engine slot instead of waiting for a remote
-//! `environment_open`) and builds a local Lua state on that *same* engine.
+//! `environment_open`), and its prompt runs cells on its own server.
 //!
 //! These tests exercise the wiring the console assembles — they do not spawn
-//! the interactive binary (which blocks on a TTY). The mutual-exclusion between
-//! a local `RE:run` and the queue worker is enforced structurally by the engine
-//! itself and covered by `run_async_rejects_concurrent_plan_and_releases_after`
-//! in `runengine_features.rs`; the engine is the single owner of that contract,
-//! so it is proven at that boundary rather than duplicated through the server.
+//! the interactive binary (which blocks on a TTY); the prompt's path through
+//! the server is tested in the binary's `console` module.
 
 #![cfg(all(feature = "qs", feature = "host"))]
 
@@ -91,10 +88,9 @@ async fn console_preopen_reports_environment_open_without_open_call() {
     tokio::time::sleep(Duration::from_millis(200)).await;
 }
 
-/// The console builds its local prompt's Lua state via `build_shared_lua` on the
-/// shared engine. That state must expose every registered device as a global
-/// (the same publishing the daemon-side `lua_eval` state performs), so the local
-/// face can drive the same devices the queue worker sees.
+/// The Lua state cells run in, the console prompt's included, is built by
+/// `build_shared_lua`. It must expose every registered device as a global, so
+/// a cell drives the same devices the queue worker sees.
 #[test]
 fn console_local_lua_state_sees_shared_registry_devices() {
     let det = SoftDetector::new("det1");

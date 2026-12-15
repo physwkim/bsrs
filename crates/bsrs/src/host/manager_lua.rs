@@ -195,6 +195,38 @@ impl ManagerLuaState {
         }
     }
 
+    /// Run `f` on the Lua state cells run in, for reading it (completion,
+    /// introspection). `None` with no environment open, or while a cell
+    /// holds the state.
+    pub fn with_lua<R>(&self, f: impl FnOnce(&Lua) -> R) -> Option<R> {
+        let re = self.engine_slot.try_lock().ok()?.clone()?;
+        let mut g = match self.lua.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        let lua = Self::state_on(&mut g, re, &self.registry, &self.interrupt).ok()?;
+        Some(f(lua))
+    }
+
+    /// The state whose `RE` is `re`: the one held if it was built for `re`,
+    /// else a fresh one in its place.
+    fn state_on<'a>(
+        held: &'a mut Option<EngineLua>,
+        re: Arc<RunEngine>,
+        registry: &Registry,
+        interrupt: &Arc<Interrupt>,
+    ) -> mlua::Result<&'a Lua> {
+        let state = match held.take() {
+            Some(state) if Arc::ptr_eq(&state.re, &re) => state,
+            _ => EngineLua {
+                lua: Self::build_state(re.clone(), registry, interrupt.clone())?,
+                re,
+            },
+        };
+        Ok(&held.insert(state).lua)
+    }
+
     fn build_state(
         re: Arc<RunEngine>,
         registry: &Registry,
@@ -218,11 +250,8 @@ impl ManagerLuaState {
 }
 
 /// Build an mlua state bound to `re` (via [`build_lua`]) with every device in
-/// `registry` published as a Lua global under its declared name. Shared by the
-/// daemon-side [`ManagerLuaState`] (remote `lua_eval`) and the fused console's
-/// local prompt: both faces resolve the *same* engine and the *same* device
-/// instances, though — because `mlua::Lua` is `!Send` — each runs its own Lua
-/// state on its own thread.
+/// `registry` published as a Lua global under its declared name: the state
+/// [`ManagerLuaState`] runs every cell in, the console prompt's included.
 pub fn build_shared_lua(re: Arc<RunEngine>, registry: &Registry) -> mlua::Result<Lua> {
     let lua = build_lua(re)?;
     // Publish each registered device as a Lua global with its
@@ -307,20 +336,16 @@ impl LuaEvaluator for ManagerLuaState {
         let src = source.to_string();
         tokio::task::spawn_blocking(move || {
             let mut g = lock_recover(&lua);
-            let state = match g.take() {
-                Some(state) if Arc::ptr_eq(&state.re, &re) => state,
-                _ => match Self::build_state(re.clone(), &registry, interrupt.clone()) {
-                    Ok(lua) => EngineLua { re, lua },
-                    Err(e) => {
-                        return EvalResult {
-                            stdout: String::new(),
-                            return_value: None,
-                            error: Some(format!("lua_eval: build state: {e}")),
-                        };
-                    }
-                },
+            let lua_ref = match Self::state_on(&mut g, re, &registry, &interrupt) {
+                Ok(l) => l,
+                Err(e) => {
+                    return EvalResult {
+                        stdout: String::new(),
+                        return_value: None,
+                        error: Some(format!("lua_eval: build state: {e}")),
+                    };
+                }
             };
-            let lua_ref = &g.insert(state).lua;
             let running = interrupt.enter();
             lua_ref.set_app_data(CellMeta(meta));
             let r = eval_in(lua_ref, &src);
