@@ -691,191 +691,506 @@ impl Registry {
         self.register_plan_with_meta(name, factory, meta);
     }
 
-    /// Convenience: register the 1-D step `scan(detectors, motor, start,
-    /// stop, num)`: `num` evenly spaced points from `start` to `stop`, both
-    /// included, reading the detectors and the motor at each.
+    /// Convenience: register bluesky's `scan(detectors, *args, num=None)`:
+    /// `args` repeat (motor, start, stop) and every motor steps together
+    /// through `num` evenly spaced points; `num` may also close `args`.
     pub fn register_plan_scan(&mut self, name: impl Into<String>) {
-        let factory: PlanFactory = Arc::new(|reg, args| {
-            let scan = parse_scan_args("scan", args)?;
-            let (detectors, motor, reader) = scan.devices(reg)?;
-            Ok(crate::plans::scan_1d(
-                detectors, motor, reader, scan.start, scan.stop, scan.num,
-            ))
-        });
-        let meta = scan_meta(
-            "Step one motor through `num` evenly spaced points from `start` to `stop`, \
-             reading the detectors at each.",
-            "",
-        );
-        self.register_plan_with_meta(name, factory, meta);
+        self.register_signed(name, ScanPlan::Scan);
     }
 
-    /// Convenience: register bluesky's 1-D `rel_scan(detectors, motor, start,
-    /// stop, num)`: a `scan` whose bounds are offsets from the motor's
-    /// setpoint as the run starts, after which the motor goes back there.
+    /// Convenience: register bluesky's `rel_scan(detectors, *args,
+    /// num=None)`: a `scan` whose bounds are offsets from each motor's
+    /// setpoint as the run starts, after which the motors go back there.
     /// The setpoint is read when the item runs, not when it is queued; a
     /// motor that cannot say where it is fails the run before it moves.
     pub fn register_plan_rel_scan(&mut self, name: impl Into<String>) {
-        let factory: PlanFactory = Arc::new(|reg, args| {
-            let scan = parse_scan_args("rel_scan", args)?;
-            let (detectors, _, reader) = scan.devices(reg)?;
-            let motor = reg
-                .locatable(&scan.motor)
-                .ok_or_else(|| format!("rel_scan: {} cannot report its position", scan.motor))?
-                .clone();
-            Ok(crate::plans::rel_scan(
-                detectors, motor, reader, scan.start, scan.stop, scan.num,
-            ))
-        });
-        let meta = scan_meta(
-            "Step one motor through `num` evenly spaced points from `start` to `stop`, \
-             both relative to where it is when the run starts, reading the detectors at \
-             each; the motor returns there afterwards.",
-            ", relative to the motor's position at the start",
-        );
+        self.register_signed(name, ScanPlan::RelScan);
+    }
+
+    /// Convenience: register bluesky's `list_scan(detectors, *args)`: `args`
+    /// repeat (motor, positions), the lists as long as each other, and the
+    /// motors visit them together.
+    pub fn register_plan_list_scan(&mut self, name: impl Into<String>) {
+        self.register_signed(name, ScanPlan::ListScan);
+    }
+
+    /// Convenience: register bluesky's `rel_list_scan(detectors, *args)`: a
+    /// `list_scan` whose positions are offsets from each motor's setpoint,
+    /// the motors returned there afterwards.
+    pub fn register_plan_rel_list_scan(&mut self, name: impl Into<String>) {
+        self.register_signed(name, ScanPlan::RelListScan);
+    }
+
+    /// Convenience: register bluesky's `grid_scan(detectors, *args,
+    /// snake_axes=None)`: `args` repeat (motor, start, stop, num), the first
+    /// motor the slowest; with `snake_axes` true every faster motor reverses
+    /// on alternate passes.
+    pub fn register_plan_grid_scan(&mut self, name: impl Into<String>) {
+        self.register_signed(name, ScanPlan::GridScan);
+    }
+
+    /// Convenience: register bluesky's `rel_grid_scan(detectors, *args,
+    /// snake_axes=None)`: a `grid_scan` whose bounds are offsets from each
+    /// motor's setpoint, the motors returned there afterwards.
+    pub fn register_plan_rel_grid_scan(&mut self, name: impl Into<String>) {
+        self.register_signed(name, ScanPlan::RelGridScan);
+    }
+
+    /// Convenience: register bluesky's `inner_product_scan(detectors, num,
+    /// *args)`: `args` repeat (motor, start, stop), the motors stepping
+    /// together through `num` points.
+    pub fn register_plan_inner_product_scan(&mut self, name: impl Into<String>) {
+        self.register_signed(name, ScanPlan::InnerProductScan);
+    }
+
+    /// Convenience: register `log_scan(detectors, motor, start, stop, num)`:
+    /// `num` points from `start` to `stop`, both included, spaced evenly in
+    /// the logarithm of the position.
+    pub fn register_plan_log_scan(&mut self, name: impl Into<String>) {
+        self.register_signed(name, ScanPlan::LogScan);
+    }
+
+    fn register_signed(&mut self, name: impl Into<String>, plan: ScanPlan) {
+        let meta = plan.meta();
+        let params = meta.parameters.clone();
+        let factory: PlanFactory =
+            Arc::new(move |reg, item| plan.build(reg, &Bound::new(plan.name(), &params, item)?));
         self.register_plan_with_meta(name, factory, meta);
     }
 }
 
-/// The schema `scan` and `rel_scan` share; `bound` follows each bound's
-/// description.
-fn scan_meta(description: &str, bound: &str) -> PlanMeta {
-    let param = |name: &str, ty: &str, about: String| {
-        ParamSpec::new(name, ParamKind::PositionalOrKeyword)
-            .with_type(ty)
-            .with_description(about)
-    };
-    PlanMeta {
-        description: Some(description.to_string()),
-        parameters: vec![
-            param(
-                "detectors",
-                "typing.List[Readable]",
-                "Readable device names to read at each point.".into(),
-            ),
-            param("motor", "Movable", "The movable device to step.".into()),
-            param("start", "float", format!("First position{bound}.")),
-            param("stop", "float", format!("Last position{bound}.")),
-            param("num", "int", "Number of points.".into()),
-        ],
-    }
+/// The scans a queue item reaches through [`Bound`]: each one's signature is
+/// its `plans_allowed` schema, so what the queue advertises is what it binds.
+#[derive(Clone, Copy, Debug)]
+enum ScanPlan {
+    Scan,
+    RelScan,
+    ListScan,
+    RelListScan,
+    GridScan,
+    RelGridScan,
+    InnerProductScan,
+    LogScan,
 }
 
-/// A scan's detectors, its motor, and the motor as it is read.
-type ScanDevices = (
-    Vec<Arc<dyn ReadableObj>>,
-    Arc<dyn MovableObj>,
-    Arc<dyn ReadableObj>,
-);
-
-/// A 1-D `scan` or `rel_scan` queue item's arguments.
-#[derive(Debug, PartialEq)]
-struct ScanArgs {
-    plan: &'static str,
-    detectors: Vec<String>,
-    motor: String,
-    start: f64,
-    stop: f64,
-    num: usize,
-}
-
-impl ScanArgs {
-    /// The detectors, and the motor as it is moved and as it is read.
-    fn devices(&self, reg: &Registry) -> Result<ScanDevices, String> {
-        let plan = self.plan;
-        let detectors = self
-            .detectors
-            .iter()
-            .map(|d| {
-                reg.readable(d)
-                    .cloned()
-                    .ok_or_else(|| format!("{plan}: unknown detector: {d}"))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let motor = reg
-            .movable(&self.motor)
-            .ok_or_else(|| format!("{plan}: {} is not a movable device", self.motor))?
-            .clone();
-        let reader = reg
-            .readable(&self.motor)
-            .ok_or_else(|| format!("{plan}: {} cannot be read", self.motor))?
-            .clone();
-        Ok((detectors, motor, reader))
-    }
-}
-
-/// `scan` / `rel_scan(detectors, motor, start, stop, num)` from a queue item,
-/// bound as Python binds the signature: each parameter once, by position or
-/// by keyword. bluesky's `args: [[dets], motor, start, stop]` with
-/// `kwargs: {num}` is that rule too.
-fn parse_scan_args(plan: &'static str, args: &Value) -> Result<ScanArgs, String> {
-    const PARAMS: [&str; 5] = ["detectors", "motor", "start", "stop", "num"];
-    let obj = args
-        .as_object()
-        .ok_or_else(|| format!("{plan} args must be object; got {args}"))?;
-    let positional = match obj.get("args") {
-        None | Some(Value::Null) => &[][..],
-        Some(Value::Array(a)) => a.as_slice(),
-        Some(other) => return Err(format!("{plan}: args {other} is not a list")),
-    };
-    if positional.len() > PARAMS.len() {
-        return Err(format!("{plan} takes (detectors, motor, start, stop, num)"));
-    }
-    let mut bound: [Option<&Value>; 5] = [None; 5];
-    for (slot, value) in bound.iter_mut().zip(positional) {
-        *slot = Some(value);
-    }
-    if let Some(kwargs) = obj.get("kwargs").filter(|k| !k.is_null()) {
-        let kwargs = kwargs
-            .as_object()
-            .ok_or_else(|| format!("{plan}: kwargs {kwargs} is not a map"))?;
-        for (key, value) in kwargs {
-            let i = PARAMS
-                .iter()
-                .position(|p| p == key)
-                .ok_or_else(|| format!("{plan} takes no argument {key:?}"))?;
-            if bound[i].replace(value).is_some() {
-                return Err(format!("{plan} got {key} twice"));
-            }
+impl ScanPlan {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Scan => "scan",
+            Self::RelScan => "rel_scan",
+            Self::ListScan => "list_scan",
+            Self::RelListScan => "rel_list_scan",
+            Self::GridScan => "grid_scan",
+            Self::RelGridScan => "rel_grid_scan",
+            Self::InnerProductScan => "inner_product_scan",
+            Self::LogScan => "log_scan",
         }
     }
-    let [Some(detectors), Some(motor), Some(start), Some(stop), Some(num)] = bound else {
-        let missing = PARAMS
-            .iter()
-            .zip(bound)
-            .find_map(|(p, v)| v.is_none().then_some(*p))
-            .unwrap_or_default();
-        return Err(format!("{plan}: missing '{missing}' argument"));
-    };
-    let detectors = detectors
-        .as_array()
-        .ok_or_else(|| format!("{plan}: detectors {detectors} is not a list"))?
-        .iter()
-        .map(|d| {
-            d.as_str()
-                .map(str::to_owned)
-                .ok_or_else(|| format!("{plan}: detector {d} is not a device name"))
+
+    fn relative(self) -> bool {
+        matches!(self, Self::RelScan | Self::RelListScan | Self::RelGridScan)
+    }
+
+    /// What one repeat of `args` holds; nothing for a plan without `*args`.
+    fn group(self) -> &'static [&'static str] {
+        match self {
+            Self::Scan | Self::RelScan | Self::InnerProductScan => &["motor", "start", "stop"],
+            Self::ListScan | Self::RelListScan => &["motor", "positions"],
+            Self::GridScan | Self::RelGridScan => &["motor", "start", "stop", "num"],
+            Self::LogScan => &[],
+        }
+    }
+
+    fn meta(self) -> PlanMeta {
+        let param = |name: &str, kind: ParamKind, ty: &str, about: String| {
+            ParamSpec::new(name, kind)
+                .with_type(ty)
+                .with_description(about)
+        };
+        let pok = ParamKind::PositionalOrKeyword;
+        let detectors = param(
+            "detectors",
+            pok,
+            "typing.List[Readable]",
+            "Readable device names to read at each point.".into(),
+        );
+        let offsets = if self.relative() {
+            ", each relative to the motor's position at the start"
+        } else {
+            ""
+        };
+        let args = |group: &[&str]| {
+            param(
+                "args",
+                ParamKind::VarPositional,
+                "typing.Any",
+                format!("Repeats of ({}){offsets}.", group.join(", ")),
+            )
+        };
+        let num = |kind: ParamKind| param("num", kind, "int", "Number of points.".into());
+        let (description, parameters) = match self {
+            Self::Scan | Self::RelScan => (
+                format!(
+                    "Step every motor together through `num` evenly spaced points from its \
+                     start to its stop{offsets}, reading the detectors at each. `num` may \
+                     also close `args`."
+                ),
+                vec![
+                    detectors,
+                    args(self.group()),
+                    num(ParamKind::KeywordOnly).with_default("None"),
+                ],
+            ),
+            Self::ListScan | Self::RelListScan => (
+                format!(
+                    "Move every motor together through its list of positions{offsets}, \
+                     reading the detectors at each; the lists are as long as each other."
+                ),
+                vec![detectors, args(self.group())],
+            ),
+            Self::GridScan | Self::RelGridScan => (
+                format!(
+                    "Step the motors through the grid of their points{offsets}, the first \
+                     motor the slowest, reading the detectors at each."
+                ),
+                vec![
+                    detectors,
+                    args(self.group()),
+                    param(
+                        "snake_axes",
+                        ParamKind::KeywordOnly,
+                        "bool",
+                        "Reverse every motor but the slowest on alternate passes.".into(),
+                    )
+                    .with_default("None"),
+                ],
+            ),
+            Self::InnerProductScan => (
+                "Step every motor together through `num` evenly spaced points from its \
+                 start to its stop, reading the detectors at each."
+                    .to_string(),
+                vec![detectors, num(pok), args(self.group())],
+            ),
+            Self::LogScan => (
+                "Step one motor through `num` points from `start` to `stop`, both included, \
+                 spaced evenly in the logarithm of the position."
+                    .to_string(),
+                vec![
+                    detectors,
+                    param(
+                        "motor",
+                        pok,
+                        "Movable",
+                        "The movable device to step.".into(),
+                    ),
+                    param("start", pok, "float", "First position.".into()),
+                    param("stop", pok, "float", "Last position.".into()),
+                    num(pok),
+                ],
+            ),
+        };
+        PlanMeta {
+            description: Some(description),
+            parameters,
+        }
+    }
+
+    fn build(self, reg: &Registry, b: &Bound) -> Result<Plan, String> {
+        use crate::plans;
+        let detectors = b.detectors(reg)?;
+        let span = |a: &Axis| -> Result<(f64, f64), String> {
+            Ok((
+                b.number("start", &a.rest[0])?,
+                b.number("stop", &a.rest[1])?,
+            ))
+        };
+        Ok(match self {
+            Self::Scan | Self::RelScan => {
+                let (args, num) = match (b.get("num"), b.var) {
+                    (Some(num), args) => (args, num),
+                    (None, [args @ .., num]) if args.len().is_multiple_of(3) => (args, num),
+                    (None, _) => return Err(format!("{}: missing 'num' argument", b.plan)),
+                };
+                let num = b.count("num", num)?;
+                let axes = b.axes(reg, self.group(), args)?;
+                if self.relative() {
+                    let axes = axes
+                        .iter()
+                        .map(|a| {
+                            let (s, e) = span(a)?;
+                            Ok((b.located(reg, a.name)?, a.reader.clone(), s, e))
+                        })
+                        .collect::<Result<_, String>>()?;
+                    plans::rel_scan_nd(detectors, axes, num)
+                } else {
+                    let axes = axes
+                        .iter()
+                        .map(|a| {
+                            let (s, e) = span(a)?;
+                            Ok((a.motor.clone(), a.reader.clone(), s, e))
+                        })
+                        .collect::<Result<_, String>>()?;
+                    plans::scan(detectors, axes, num)
+                }
+            }
+            Self::InnerProductScan => {
+                let num = b.count("num", b.required("num")?)?;
+                let axes = b
+                    .axes(reg, self.group(), b.var)?
+                    .iter()
+                    .map(|a| {
+                        let (s, e) = span(a)?;
+                        Ok((a.motor.clone(), a.reader.clone(), s, e))
+                    })
+                    .collect::<Result<_, String>>()?;
+                plans::inner_product_scan(detectors, num, axes)
+            }
+            Self::ListScan | Self::RelListScan => {
+                let axes = b.axes(reg, self.group(), b.var)?;
+                if self.relative() {
+                    let axes = axes
+                        .iter()
+                        .map(|a| {
+                            let at = b.positions(&a.rest[0])?;
+                            Ok((b.located(reg, a.name)?, a.reader.clone(), at))
+                        })
+                        .collect::<Result<_, String>>()?;
+                    plans::rel_list_scan_nd(detectors, axes)
+                } else {
+                    let axes = axes
+                        .iter()
+                        .map(|a| Ok((a.motor.clone(), a.reader.clone(), b.positions(&a.rest[0])?)))
+                        .collect::<Result<_, String>>()?;
+                    plans::list_scan_nd(detectors, axes, None)
+                }
+            }
+            Self::GridScan | Self::RelGridScan => {
+                let snake = match b.get("snake_axes") {
+                    None | Some(Value::Bool(false)) => plans::SnakeAxes::None,
+                    Some(Value::Bool(true)) => plans::SnakeAxes::All,
+                    Some(v) => return Err(format!("{}: snake_axes {v} is not a bool", b.plan)),
+                };
+                let axes = b.axes(reg, self.group(), b.var)?;
+                if self.relative() {
+                    let axes = axes
+                        .iter()
+                        .map(|a| {
+                            let ((s, e), n) = (span(a)?, b.count("num", &a.rest[2])?);
+                            Ok((b.located(reg, a.name)?, a.reader.clone(), s, e, n))
+                        })
+                        .collect::<Result<_, String>>()?;
+                    plans::rel_grid_scan_nd(detectors, axes, snake)
+                } else {
+                    let axes = axes
+                        .iter()
+                        .map(|a| {
+                            let ((s, e), n) = (span(a)?, b.count("num", &a.rest[2])?);
+                            Ok((a.motor.clone(), a.reader.clone(), s, e, n))
+                        })
+                        .collect::<Result<_, String>>()?;
+                    plans::grid_scan_nd(detectors, axes, snake)
+                }
+            }
+            Self::LogScan => {
+                let axis = b.motor(reg, b.required("motor")?)?;
+                plans::log_scan(
+                    detectors,
+                    axis.motor,
+                    axis.reader,
+                    b.number("start", b.required("start")?)?,
+                    b.number("stop", b.required("stop")?)?,
+                    b.count("num", b.required("num")?)?,
+                )
+            }
         })
-        .collect::<Result<Vec<_>, _>>()?;
-    let motor = motor
-        .as_str()
-        .ok_or_else(|| format!("{plan}: motor {motor} is not a device name"))?
-        .to_owned();
-    let position = |name: &str, v: &Value| {
+    }
+}
+
+/// A motor a queue item names, as it is moved and as it is read, with the
+/// rest of its repeat of `args`.
+struct Axis<'v> {
+    name: &'v str,
+    motor: Arc<dyn MovableObj>,
+    reader: Arc<dyn ReadableObj>,
+    rest: &'v [Value],
+}
+
+/// A queue item's `{args, kwargs}` bound to a plan's signature as Python
+/// binds one: positions fill the parameters in order up to `*args`, which
+/// takes the rest; a keyword names a parameter that is not positional-only
+/// or variadic; nothing binds twice and nothing required is left out.
+#[derive(Debug)]
+struct Bound<'v> {
+    plan: &'static str,
+    named: Vec<(&'v str, &'v Value)>,
+    var: &'v [Value],
+}
+
+impl<'v> Bound<'v> {
+    fn new(plan: &'static str, params: &'v [ParamSpec], item: &'v Value) -> Result<Self, String> {
+        let obj = item
+            .as_object()
+            .ok_or_else(|| format!("{plan} args must be object; got {item}"))?;
+        let mut positional = match obj.get("args") {
+            None | Some(Value::Null) => &[][..],
+            Some(Value::Array(a)) => a.as_slice(),
+            Some(other) => return Err(format!("{plan}: args {other} is not a list")),
+        };
+        let signature = || {
+            let shown = params.iter().map(|p| match (p.kind, &p.default) {
+                (ParamKind::VarPositional, _) => format!("*{}", p.name),
+                (_, Some(d)) => format!("{}={d}", p.name),
+                (_, None) => p.name.clone(),
+            });
+            format!("{plan} takes ({})", shown.collect::<Vec<_>>().join(", "))
+        };
+        let mut named: Vec<(&str, &Value)> = Vec::new();
+        let mut var: &[Value] = &[];
+        for p in params {
+            match p.kind {
+                ParamKind::PositionalOnly | ParamKind::PositionalOrKeyword => {
+                    if let [first, rest @ ..] = positional {
+                        named.push((&p.name, first));
+                        positional = rest;
+                    }
+                }
+                ParamKind::VarPositional => var = std::mem::take(&mut positional),
+                ParamKind::KeywordOnly | ParamKind::VarKeyword => {}
+            }
+        }
+        if !positional.is_empty() {
+            return Err(signature());
+        }
+        if let Some(kwargs) = obj.get("kwargs").filter(|k| !k.is_null()) {
+            let kwargs = kwargs
+                .as_object()
+                .ok_or_else(|| format!("{plan}: kwargs {kwargs} is not a map"))?;
+            for (key, value) in kwargs {
+                let keyword = params.iter().any(|p| {
+                    p.name == *key
+                        && matches!(
+                            p.kind,
+                            ParamKind::PositionalOrKeyword | ParamKind::KeywordOnly
+                        )
+                });
+                if !keyword {
+                    return Err(format!("{plan} takes no argument {key:?}"));
+                }
+                if named.iter().any(|(n, _)| n == key) {
+                    return Err(format!("{plan} got {key} twice"));
+                }
+                named.push((key, value));
+            }
+        }
+        if let Some(missing) = params.iter().find(|p| {
+            p.default.is_none()
+                && p.kind != ParamKind::VarPositional
+                && p.kind != ParamKind::VarKeyword
+                && !named.iter().any(|(n, _)| *n == p.name)
+        }) {
+            return Err(format!("{plan}: missing '{}' argument", missing.name));
+        }
+        Ok(Self { plan, named, var })
+    }
+
+    /// The value bound to `name`, a `None` (JSON null) read as unbound.
+    fn get(&self, name: &str) -> Option<&'v Value> {
+        self.named
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, v)| *v)
+            .filter(|v| !v.is_null())
+    }
+
+    fn required(&self, name: &str) -> Result<&'v Value, String> {
+        self.get(name)
+            .ok_or_else(|| format!("{}: missing '{name}' argument", self.plan))
+    }
+
+    fn number(&self, name: &str, v: &Value) -> Result<f64, String> {
         v.as_f64()
-            .ok_or_else(|| format!("{plan}: {name} {v} is not a number"))
-    };
-    let num = num
-        .as_u64()
-        .ok_or_else(|| format!("{plan}: num {num} is not a count"))?;
-    Ok(ScanArgs {
-        plan,
-        detectors,
-        motor,
-        start: position("start", start)?,
-        stop: position("stop", stop)?,
-        num: num as usize,
-    })
+            .ok_or_else(|| format!("{}: {name} {v} is not a number", self.plan))
+    }
+
+    fn count(&self, name: &str, v: &Value) -> Result<usize, String> {
+        v.as_u64()
+            .map(|n| n as usize)
+            .ok_or_else(|| format!("{}: {name} {v} is not a count", self.plan))
+    }
+
+    fn positions(&self, v: &Value) -> Result<Vec<f64>, String> {
+        v.as_array()
+            .ok_or_else(|| format!("{}: positions {v} is not a list", self.plan))?
+            .iter()
+            .map(|p| self.number("position", p))
+            .collect()
+    }
+
+    fn detectors(&self, reg: &Registry) -> Result<Vec<Arc<dyn ReadableObj>>, String> {
+        let plan = self.plan;
+        let list = self.required("detectors")?;
+        list.as_array()
+            .ok_or_else(|| format!("{plan}: detectors {list} is not a list"))?
+            .iter()
+            .map(|d| {
+                let name = d
+                    .as_str()
+                    .ok_or_else(|| format!("{plan}: detector {d} is not a device name"))?;
+                reg.readable(name)
+                    .cloned()
+                    .ok_or_else(|| format!("{plan}: unknown detector: {name}"))
+            })
+            .collect()
+    }
+
+    fn motor(&self, reg: &Registry, v: &'v Value) -> Result<Axis<'v>, String> {
+        let plan = self.plan;
+        let name = v
+            .as_str()
+            .ok_or_else(|| format!("{plan}: motor {v} is not a device name"))?;
+        let motor = reg
+            .movable(name)
+            .ok_or_else(|| format!("{plan}: {name} is not a movable device"))?;
+        let reader = reg
+            .readable(name)
+            .ok_or_else(|| format!("{plan}: {name} cannot be read"))?;
+        Ok(Axis {
+            name,
+            motor: motor.clone(),
+            reader: reader.clone(),
+            rest: &[],
+        })
+    }
+
+    fn located(&self, reg: &Registry, name: &str) -> Result<Arc<dyn LocatableObj>, String> {
+        reg.locatable(name)
+            .cloned()
+            .ok_or_else(|| format!("{}: {name} cannot report its position", self.plan))
+    }
+
+    /// `args` cut into repeats of `shape`, each naming a different motor.
+    fn axes(
+        &self,
+        reg: &Registry,
+        shape: &[&str],
+        args: &'v [Value],
+    ) -> Result<Vec<Axis<'v>>, String> {
+        if args.is_empty() || !args.len().is_multiple_of(shape.len()) {
+            return Err(format!("{}: args repeat ({})", self.plan, shape.join(", ")));
+        }
+        let mut axes: Vec<Axis> = Vec::with_capacity(args.len() / shape.len());
+        for group in args.chunks(shape.len()) {
+            let axis = Axis {
+                rest: &group[1..],
+                ..self.motor(reg, &group[0])?
+            };
+            if axes.iter().any(|a| a.name == axis.name) {
+                return Err(format!("{} got {} twice", self.plan, axis.name));
+            }
+            axes.push(axis);
+        }
+        Ok(axes)
+    }
 }
 
 /// An `mv` queue item's arguments.
@@ -1220,82 +1535,275 @@ mod tests {
         }
     }
 
-    // Each parameter binds once, by position or by keyword, so bluesky's
-    // positional form, the gate's keyword form and any mix read alike.
-    #[test]
-    fn scan_binds_each_argument_by_position_or_keyword() {
+    /// A registry of one detector and two soft motors, with every scan.
+    fn scans() -> Registry {
+        use crate::backends::soft::{SoftDetector, SoftMotor};
+        let mut reg = Registry::new();
+        reg.register_readable("det1", SoftDetector::new("det1") as Arc<dyn ReadableObj>);
+        reg.register_positioner("m1", Arc::new(SoftMotor::new("m1", Some(10.0))));
+        reg.register_positioner("m2", Arc::new(SoftMotor::new("m2", Some(20.0))));
+        reg.register_plan_scan("scan");
+        reg.register_plan_rel_scan("rel_scan");
+        reg.register_plan_list_scan("list_scan");
+        reg.register_plan_rel_list_scan("rel_list_scan");
+        reg.register_plan_grid_scan("grid_scan");
+        reg.register_plan_rel_grid_scan("rel_grid_scan");
+        reg.register_plan_inner_product_scan("inner_product_scan");
+        reg.register_plan_log_scan("log_scan");
+        reg
+    }
+
+    /// Each motor's targets, in order, as the plan `item` builds them.
+    async fn targets(reg: &Registry, plan: &str, item: Value) -> Vec<(String, f64)> {
+        use crate::core::msg::Msg;
+        use crate::core::PlanItem;
+        use futures::StreamExt;
+        let built = reg.plan(plan).unwrap()(reg, &item).unwrap_or_else(|e| panic!("{e}"));
+        built
+            .filter_map(|(PlanItem::Bare(m) | PlanItem::Respond(m, _))| async move {
+                match m {
+                    Msg::Set { obj, value, group } if group.as_deref() != Some("reset") => {
+                        Some((obj.name().to_string(), value))
+                    }
+                    Msg::Fail(why) => panic!("{why}"),
+                    _ => None,
+                }
+            })
+            .collect()
+            .await
+    }
+
+    // bluesky's signatures: every parameter up to `*args` by position, the
+    // rest by keyword, and `scan`'s `num` closing `args` when not a keyword.
+    #[tokio::test]
+    async fn each_scan_binds_bluesky_signature() {
         use serde_json::json;
-        let expected = ScanArgs {
-            plan: "scan",
-            detectors: vec!["d1".into(), "d2".into()],
-            motor: "m1".into(),
-            start: -1.0,
-            stop: 2.5,
-            num: 4,
+        let reg = scans();
+        let at = |pairs: &[(&str, f64)]| {
+            pairs
+                .iter()
+                .map(|(m, v)| (m.to_string(), *v))
+                .collect::<Vec<_>>()
         };
-        for item in [
-            json!({"args": [["d1", "d2"], "m1", -1, 2.5, 4]}),
-            json!({"args": [["d1", "d2"], "m1", -1, 2.5], "kwargs": {"num": 4}}),
-            json!({"kwargs": {"detectors": ["d1", "d2"], "motor": "m1",
-                              "start": -1, "stop": 2.5, "num": 4}}),
-            json!({"args": [["d1", "d2"]], "kwargs": {"num": 4, "stop": 2.5,
-                                                    "motor": "m1", "start": -1}}),
+        for (plan, item, want) in [
+            (
+                "scan",
+                json!({"args": [["det1"], "m1", 0, 2, "m2", 4, 0], "kwargs": {"num": 3}}),
+                at(&[
+                    ("m1", 0.),
+                    ("m2", 4.),
+                    ("m1", 1.),
+                    ("m2", 2.),
+                    ("m1", 2.),
+                    ("m2", 0.),
+                ]),
+            ),
+            (
+                "scan",
+                json!({"args": [["det1"], "m1", 0, 1, 2]}),
+                at(&[("m1", 0.), ("m1", 1.)]),
+            ),
+            (
+                "rel_scan",
+                json!({"args": [["det1"], "m1", -1, 1, "m2", 0, 2], "kwargs": {"num": 2}}),
+                at(&[("m1", 9.), ("m2", 20.), ("m1", 11.), ("m2", 22.)]),
+            ),
+            (
+                "list_scan",
+                json!({"args": [["det1"], "m1", [1, 3], "m2", [5, 6]]}),
+                at(&[("m1", 1.), ("m2", 5.), ("m1", 3.), ("m2", 6.)]),
+            ),
+            (
+                "rel_list_scan",
+                json!({"args": [["det1"], "m2", [1, -1]]}),
+                at(&[("m2", 21.), ("m2", 19.)]),
+            ),
+            (
+                "grid_scan",
+                json!({"args": [["det1"], "m1", 0, 1, 2, "m2", 0, 1, 2],
+                       "kwargs": {"snake_axes": true}}),
+                at(&[("m1", 0.), ("m2", 0.), ("m2", 1.), ("m1", 1.), ("m2", 0.)]),
+            ),
+            (
+                "rel_grid_scan",
+                json!({"args": [["det1"], "m1", 0, 1, 2, "m2", 0, 1, 2],
+                       "kwargs": {"snake_axes": null}}),
+                at(&[
+                    ("m1", 10.),
+                    ("m2", 20.),
+                    ("m2", 21.),
+                    ("m1", 11.),
+                    ("m2", 20.),
+                    ("m2", 21.),
+                ]),
+            ),
+            (
+                "inner_product_scan",
+                json!({"args": [["det1"], 2, "m1", 0, 1, "m2", 1, 0]}),
+                at(&[("m1", 0.), ("m2", 1.), ("m1", 1.), ("m2", 0.)]),
+            ),
+            (
+                "log_scan",
+                json!({"args": [["det1"], "m1"], "kwargs": {"start": 1, "stop": 100, "num": 3}}),
+                at(&[("m1", 1.), ("m1", 10.), ("m1", 100.)]),
+            ),
         ] {
-            assert_eq!(
-                parse_scan_args("scan", &item).as_ref(),
-                Ok(&expected),
-                "{item}"
-            );
+            let got = targets(&reg, plan, item.clone()).await;
+            assert_eq!(got.len(), want.len(), "{plan} {item}: {got:?}");
+            for ((gm, gv), (wm, wv)) in got.iter().zip(&want) {
+                assert!(gm == wm && (gv - wv).abs() < 1e-9, "{plan} {item}: {got:?}");
+            }
         }
     }
 
     #[test]
-    fn scan_refuses_what_it_cannot_read() {
+    fn each_scan_refuses_what_its_signature_cannot_bind() {
         use serde_json::json;
-        for (item, why) in [
-            (json!({}), "scan: missing 'detectors' argument"),
+        let reg = scans();
+        for (plan, item, why) in [
+            ("scan", json!({}), "scan: missing 'detectors' argument"),
             (
-                json!({"args": [["d1"], "m1", 0, 1]}),
+                "scan",
+                json!({"kwargs": {"detectors": ["det1"], "num": 2}}),
+                "scan: args repeat (motor, start, stop)",
+            ),
+            (
+                "scan",
+                json!({"args": [["det1"], "m1", 0, 1]}),
                 "scan: missing 'num' argument",
             ),
             (
-                json!({"args": [["d1"], "m1", 0, 1, 3, 4]}),
-                "scan takes (detectors, motor, start, stop, num)",
+                "scan",
+                json!({"args": [["det1"], "m1", 0, 1, 3], "kwargs": {"num": 3}}),
+                "scan: args repeat (motor, start, stop)",
             ),
             (
-                json!({"args": [["d1"], "m1", 0, 1, 3], "kwargs": {"num": 3}}),
-                "scan got num twice",
-            ),
-            (
-                json!({"args": [["d1"], "m1", 0, 1, 3], "kwargs": {"per_step": null}}),
+                "scan",
+                json!({"args": [["det1"], "m1", 0, 1, 3], "kwargs": {"per_step": null}}),
                 "scan takes no argument \"per_step\"",
             ),
             (
-                json!({"args": ["d1", "m1", 0, 1, 3]}),
-                "scan: detectors \"d1\" is not a list",
+                "scan",
+                json!({"args": [["det1"]], "kwargs": {"motor": "m1", "num": 3}}),
+                "scan takes no argument \"motor\"",
             ),
             (
-                json!({"args": [["d1", 2], "m1", 0, 1, 3]}),
+                "scan",
+                json!({"args": [["det1"], "m1", 0, 1], "kwargs": {"detectors": [], "num": 3}}),
+                "scan got detectors twice",
+            ),
+            (
+                "scan",
+                json!({"args": [["det1"], "m1", 0, 1, "m1", 1, 2, 3]}),
+                "scan got m1 twice",
+            ),
+            (
+                "scan",
+                json!({"args": ["det1", "m1", 0, 1, 3]}),
+                "scan: detectors \"det1\" is not a list",
+            ),
+            (
+                "scan",
+                json!({"args": [["det1", 2], "m1", 0, 1, 3]}),
                 "scan: detector 2 is not a device name",
             ),
             (
-                json!({"args": [["d1"], 7, 0, 1, 3]}),
+                "scan",
+                json!({"args": [["det1"], 7, 0, 1, 3]}),
                 "scan: motor 7 is not a device name",
             ),
             (
-                json!({"args": [["d1"], "m1", "0", 1, 3]}),
+                "scan",
+                json!({"args": [["det1"], "m1", "0", 1, 3]}),
                 "scan: start \"0\" is not a number",
             ),
             (
-                json!({"args": [["d1"], "m1", 0, 1, 2.5]}),
+                "scan",
+                json!({"args": [["det1"], "m1", 0, 1, 2.5]}),
                 "scan: num 2.5 is not a count",
             ),
             (
-                json!({"args": "d1", "kwargs": {"num": 1}}),
-                "scan: args \"d1\" is not a list",
+                "scan",
+                json!({"args": "det1", "kwargs": {"num": 1}}),
+                "scan: args \"det1\" is not a list",
+            ),
+            (
+                "list_scan",
+                json!({"args": [["det1"], "m1", 1]}),
+                "list_scan: positions 1 is not a list",
+            ),
+            (
+                "grid_scan",
+                json!({"args": [["det1"], "m1", 0, 1]}),
+                "grid_scan: args repeat (motor, start, stop, num)",
+            ),
+            (
+                "grid_scan",
+                json!({"args": [["det1"], "m1", 0, 1, 2], "kwargs": {"snake_axes": ["m1"]}}),
+                "grid_scan: snake_axes [\"m1\"] is not a bool",
+            ),
+            (
+                "inner_product_scan",
+                json!({"args": [["det1"]], "kwargs": {"num": 3}}),
+                "inner_product_scan: args repeat (motor, start, stop)",
+            ),
+            (
+                "log_scan",
+                json!({"args": [["det1"], "m1", 1, 10, 3, 4]}),
+                "log_scan takes (detectors, motor, start, stop, num)",
             ),
         ] {
-            assert_eq!(parse_scan_args("scan", &item).unwrap_err(), why, "{item}");
+            let err = reg.plan(plan).unwrap()(&reg, &item).err();
+            assert_eq!(err.as_deref(), Some(why), "{plan} {item}");
+        }
+    }
+
+    // What plans_allowed advertises is the signature the item binds to.
+    #[test]
+    fn a_scans_schema_is_its_signature() {
+        let reg = scans();
+        let dict = reg.plan_dict();
+        let kinds = |plan: &str| {
+            dict[plan]["parameters"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| {
+                    format!(
+                        "{}:{}",
+                        p["name"].as_str().unwrap(),
+                        p["kind"]["name"].as_str().unwrap()
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let pok = "POSITIONAL_OR_KEYWORD";
+        let var = "VAR_POSITIONAL";
+        let kw = "KEYWORD_ONLY";
+        for (plan, want) in [
+            ("scan", format!("detectors:{pok} args:{var} num:{kw}")),
+            ("rel_scan", format!("detectors:{pok} args:{var} num:{kw}")),
+            ("list_scan", format!("detectors:{pok} args:{var}")),
+            ("rel_list_scan", format!("detectors:{pok} args:{var}")),
+            (
+                "grid_scan",
+                format!("detectors:{pok} args:{var} snake_axes:{kw}"),
+            ),
+            (
+                "rel_grid_scan",
+                format!("detectors:{pok} args:{var} snake_axes:{kw}"),
+            ),
+            (
+                "inner_product_scan",
+                format!("detectors:{pok} num:{pok} args:{var}"),
+            ),
+            (
+                "log_scan",
+                format!("detectors:{pok} motor:{pok} start:{pok} stop:{pok} num:{pok}"),
+            ),
+        ] {
+            assert_eq!(kinds(plan), want, "{plan}");
         }
     }
 
