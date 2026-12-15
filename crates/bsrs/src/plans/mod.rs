@@ -1422,18 +1422,9 @@ pub fn rel_scan(
     stop: f64,
     num: usize,
 ) -> Plan {
-    preprocessors::from_start_setpoints("rel_scan", vec![motor], move |starts| {
-        let (motor, current) = starts[0].clone();
-        let inner = scan_1d(
-            detectors,
-            motor,
-            motor_reader,
-            current + start,
-            current + stop,
-            num,
-        );
-        preprocessors::reset_to(inner, &starts)
-    })
+    let mv: Arc<dyn MovableObj> = motor.clone();
+    let inner = scan_1d(detectors, mv, motor_reader, start, stop, num);
+    preprocessors::relative("rel_scan", vec![motor], inner)
 }
 
 /// `grid_scan(dets, m1, s1, e1, n1, m2, s2, e2, n2)` — 2-D rectilinear scan.
@@ -1720,6 +1711,14 @@ pub fn x2x_scan(
 ) -> Plan {
     let m1: Arc<dyn MovableObj> = motor1.clone();
     let m2: Arc<dyn MovableObj> = motor2.clone();
+    let plan_args = serde_json::json!({
+        "detectors": arg_names(&detectors),
+        "motor1": motor1.name(),
+        "motor2": motor2.name(),
+        "start": start,
+        "stop": stop,
+        "num": num,
+    });
     preprocessors::from_start_setpoints("x2x_scan", vec![motor1, motor2], move |starts| {
         let inner = inner_product_scan(
             detectors,
@@ -1729,6 +1728,7 @@ pub fn x2x_scan(
                 (m2, motor2_reader, start / 2.0, stop / 2.0),
             ],
         );
+        let inner = preprocessors::recorded_as(inner, "x2x_scan", Some(plan_args));
         preprocessors::offset_from(inner, &starts)
     })
 }
@@ -1929,17 +1929,15 @@ pub fn rel_list_grid_scan(
     axes: Vec<RelListGridAxis>,
 ) -> Plan {
     let motors = axes.iter().map(|(m, _, _)| m.clone()).collect();
-    preprocessors::from_start_setpoints("rel_list_grid_scan", motors, move |starts| {
-        let abs_axes: Vec<ListGridAxis> = axes
-            .into_iter()
-            .zip(&starts)
-            .map(|((motor, reader, points), (_, at))| {
-                let motor: Arc<dyn MovableObj> = motor;
-                (motor, reader, points.iter().map(|p| p + at).collect())
-            })
-            .collect();
-        preprocessors::reset_to(list_grid_scan(detectors, abs_axes), &starts)
-    })
+    let axes: Vec<ListGridAxis> = axes
+        .into_iter()
+        .map(|(motor, reader, points)| (motor as Arc<dyn MovableObj>, reader, points))
+        .collect();
+    preprocessors::relative(
+        "rel_list_grid_scan",
+        motors,
+        list_grid_scan(detectors, axes),
+    )
 }
 
 /// `grid_scan(dets, m1, s1, e1, n1, m2, s2, e2, n2, …, snake_axes)` over any
@@ -2000,17 +1998,12 @@ pub fn rel_grid_scan_nd(
     snake_axes: SnakeAxes,
 ) -> Plan {
     let motors = axes.iter().map(|(m, ..)| m.clone()).collect();
-    preprocessors::from_start_setpoints("rel_grid_scan", motors, move |starts| {
-        let abs_axes: Vec<GridAxis> = axes
-            .into_iter()
-            .zip(&starts)
-            .map(|((motor, reader, s, e, n), (_, at))| {
-                let motor: Arc<dyn MovableObj> = motor;
-                (motor, reader, s + at, e + at, n)
-            })
-            .collect();
-        preprocessors::reset_to(grid_scan_nd(detectors, abs_axes, snake_axes), &starts)
-    })
+    let axes: Vec<GridAxis> = axes
+        .into_iter()
+        .map(|(motor, reader, s, e, n)| (motor as Arc<dyn MovableObj>, reader, s, e, n))
+        .collect();
+    let inner = grid_scan_nd(detectors, axes, snake_axes);
+    preprocessors::relative("rel_grid_scan", motors, inner)
 }
 
 /// N-motor [`scan`] with each axis's bounds offset by its motor's setpoint,
@@ -2021,17 +2014,11 @@ pub fn rel_scan_nd(
     num: usize,
 ) -> Plan {
     let motors = axes.iter().map(|(m, ..)| m.clone()).collect();
-    preprocessors::from_start_setpoints("rel_scan", motors, move |starts| {
-        let abs_axes: Vec<ScanAxis> = axes
-            .into_iter()
-            .zip(&starts)
-            .map(|((motor, reader, s, e), (_, at))| {
-                let motor: Arc<dyn MovableObj> = motor;
-                (motor, reader, s + at, e + at)
-            })
-            .collect();
-        preprocessors::reset_to(scan(detectors, abs_axes, num), &starts)
-    })
+    let axes: Vec<ScanAxis> = axes
+        .into_iter()
+        .map(|(motor, reader, s, e)| (motor as Arc<dyn MovableObj>, reader, s, e))
+        .collect();
+    preprocessors::relative("rel_scan", motors, scan(detectors, axes, num))
 }
 
 /// N-motor [`list_scan_nd`] with each axis's points offset by its motor's
@@ -2039,17 +2026,11 @@ pub fn rel_scan_nd(
 /// `plans.rel_list_scan`).
 pub fn rel_list_scan_nd(detectors: Vec<Arc<dyn ReadableObj>>, axes: Vec<RelListScanAxis>) -> Plan {
     let motors = axes.iter().map(|(m, ..)| m.clone()).collect();
-    preprocessors::from_start_setpoints("rel_list_scan", motors, move |starts| {
-        let abs_axes: Vec<ListScanAxis> = axes
-            .into_iter()
-            .zip(&starts)
-            .map(|((motor, reader, points), (_, at))| {
-                let motor: Arc<dyn MovableObj> = motor;
-                (motor, reader, points.iter().map(|p| p + at).collect())
-            })
-            .collect();
-        preprocessors::reset_to(list_scan_nd(detectors, abs_axes, None), &starts)
-    })
+    let axes: Vec<ListScanAxis> = axes
+        .into_iter()
+        .map(|(motor, reader, points)| (motor as Arc<dyn MovableObj>, reader, points))
+        .collect();
+    preprocessors::relative("rel_list_scan", motors, list_scan_nd(detectors, axes, None))
 }
 
 /// `spiral_square(dets, x_motor, y_motor, x_center, y_center, x_range,
@@ -2294,14 +2275,9 @@ pub fn rel_list_scan(
     motor_reader: Arc<dyn ReadableObj>,
     points: Vec<f64>,
 ) -> Plan {
-    preprocessors::from_start_setpoints("rel_list_scan", vec![motor], move |starts| {
-        let (motor, at) = starts[0].clone();
-        let abs_points = points.iter().map(|p| p + at).collect();
-        preprocessors::reset_to(
-            list_scan(detectors, motor, motor_reader, abs_points),
-            &starts,
-        )
-    })
+    let mv: Arc<dyn MovableObj> = motor.clone();
+    let inner = list_scan(detectors, mv, motor_reader, points);
+    preprocessors::relative("rel_list_scan", vec![motor], inner)
 }
 
 /// `rel_grid_scan` — relative variant of `grid_scan`. Both motors are
@@ -2322,24 +2298,21 @@ pub fn rel_grid_scan(
     e2: f64,
     n2: usize,
 ) -> Plan {
-    let motors = vec![motor1, motor2];
-    preprocessors::from_start_setpoints("rel_grid_scan", motors, move |starts| {
-        let ((m1, b1), (m2, b2)) = (starts[0].clone(), starts[1].clone());
-        let inner = grid_scan(
-            detectors,
-            m1,
-            motor1_reader,
-            s1 + b1,
-            e1 + b1,
-            n1,
-            m2,
-            motor2_reader,
-            s2 + b2,
-            e2 + b2,
-            n2,
-        );
-        preprocessors::reset_to(inner, &starts)
-    })
+    let (m1, m2): (Arc<dyn MovableObj>, Arc<dyn MovableObj>) = (motor1.clone(), motor2.clone());
+    let inner = grid_scan(
+        detectors,
+        m1,
+        motor1_reader,
+        s1,
+        e1,
+        n1,
+        m2,
+        motor2_reader,
+        s2,
+        e2,
+        n2,
+    );
+    preprocessors::relative("rel_grid_scan", vec![motor1, motor2], inner)
 }
 
 /// `log_scan(detectors, motor, motor_readback, start, stop, num)` —
@@ -2369,7 +2342,15 @@ pub fn log_scan(
             sign * (log_start + (log_stop - log_start) * t).exp()
         })
         .collect();
-    list_scan(detectors, motor, motor_readback, points)
+    let plan_args = serde_json::json!({
+        "detectors": arg_names(&detectors),
+        "motor": motor.name(),
+        "start": start,
+        "stop": stop,
+        "num": num,
+    });
+    let inner = list_scan(detectors, motor, motor_readback, points);
+    preprocessors::recorded_as(inner, "log_scan", Some(plan_args))
 }
 
 /// `rel_log_scan(detectors, motor, motor_readback, start, stop, num)` —
@@ -2388,10 +2369,8 @@ pub fn rel_log_scan(
     num: usize,
 ) -> Plan {
     let mv: Arc<dyn MovableObj> = motor.clone();
-    preprocessors::from_start_setpoints("rel_log_scan", vec![motor], move |starts| {
-        let inner = log_scan(detectors, mv, motor_readback, start, stop, num);
-        preprocessors::reset_to(preprocessors::offset_from(inner, &starts), &starts)
-    })
+    let inner = log_scan(detectors, mv, motor_readback, start, stop, num);
+    preprocessors::relative("rel_log_scan", vec![motor], inner)
 }
 
 /// `spiral_fermat(detectors, x_motor, x_reader, y_motor, y_reader,
@@ -2485,14 +2464,11 @@ pub fn rel_spiral(
 ) -> Plan {
     let xm: Arc<dyn MovableObj> = x_motor.clone();
     let ym: Arc<dyn MovableObj> = y_motor.clone();
-    let motors = vec![x_motor, y_motor];
-    preprocessors::from_start_setpoints("rel_spiral", motors, move |starts| {
-        let inner = spiral(
-            detectors, xm, x_reader, ym, y_reader, x_start, y_start, x_range, y_range, dr, nth,
-            dr_y, tilt,
-        );
-        preprocessors::reset_to(preprocessors::offset_from(inner, &starts), &starts)
-    })
+    let inner = spiral(
+        detectors, xm, x_reader, ym, y_reader, x_start, y_start, x_range, y_range, dr, nth, dr_y,
+        tilt,
+    );
+    preprocessors::relative("rel_spiral", vec![x_motor, y_motor], inner)
 }
 
 /// `rel_spiral_square(...)` — relative variant of [`spiral_square`]; the
@@ -2515,14 +2491,10 @@ pub fn rel_spiral_square(
 ) -> Plan {
     let xm: Arc<dyn MovableObj> = x_motor.clone();
     let ym: Arc<dyn MovableObj> = y_motor.clone();
-    let motors = vec![x_motor, y_motor];
-    preprocessors::from_start_setpoints("rel_spiral_square", motors, move |starts| {
-        let inner = spiral_square(
-            detectors, xm, x_reader, ym, y_reader, x_center, y_center, x_range, y_range, x_num,
-            y_num,
-        );
-        preprocessors::reset_to(preprocessors::offset_from(inner, &starts), &starts)
-    })
+    let inner = spiral_square(
+        detectors, xm, x_reader, ym, y_reader, x_center, y_center, x_range, y_range, x_num, y_num,
+    );
+    preprocessors::relative("rel_spiral_square", vec![x_motor, y_motor], inner)
 }
 
 /// `rel_spiral_fermat(...)` — relative variant of [`spiral_fermat`]; the
@@ -2547,14 +2519,11 @@ pub fn rel_spiral_fermat(
 ) -> Plan {
     let xm: Arc<dyn MovableObj> = x_motor.clone();
     let ym: Arc<dyn MovableObj> = y_motor.clone();
-    let motors = vec![x_motor, y_motor];
-    preprocessors::from_start_setpoints("rel_spiral_fermat", motors, move |starts| {
-        let inner = spiral_fermat(
-            detectors, xm, x_reader, ym, y_reader, x_start, y_start, x_range, y_range, dr, factor,
-            dr_y, tilt,
-        );
-        preprocessors::reset_to(preprocessors::offset_from(inner, &starts), &starts)
-    })
+    let inner = spiral_fermat(
+        detectors, xm, x_reader, ym, y_reader, x_start, y_start, x_range, y_range, dr, factor,
+        dr_y, tilt,
+    );
+    preprocessors::relative("rel_spiral_fermat", vec![x_motor, y_motor], inner)
 }
 
 /// One flyer of a [`fly`] scan: its `Flyable` (kickoff/complete) paired with the
@@ -2914,24 +2883,21 @@ pub fn rel_adaptive_scan(
     backstep: bool,
     threshold: f64,
 ) -> Plan {
-    let signal_field = signal_field.into();
-    preprocessors::from_start_setpoints("rel_adaptive_scan", vec![motor], move |starts| {
-        let (motor, center) = starts[0].clone();
-        let inner = adaptive_scan(
-            detectors,
-            signal_field,
-            motor,
-            motor_reader,
-            center + start_offset,
-            center + stop_offset,
-            min_step,
-            max_step,
-            target_delta,
-            backstep,
-            threshold,
-        );
-        preprocessors::reset_to(inner, &starts)
-    })
+    let mv: Arc<dyn MovableObj> = motor.clone();
+    let inner = adaptive_scan(
+        detectors,
+        signal_field,
+        mv,
+        motor_reader,
+        start_offset,
+        stop_offset,
+        min_step,
+        max_step,
+        target_delta,
+        backstep,
+        threshold,
+    );
+    preprocessors::relative("rel_adaptive_scan", vec![motor], inner)
 }
 
 #[cfg(test)]
@@ -4394,6 +4360,293 @@ mod tests {
             vec![("m".to_string(), 10.0)],
             "rel_scan must return the motor to its start"
         );
+    }
+
+    /// The name and arguments a plan's run is recorded with.
+    async fn recorded(plan: Plan) -> (Option<String>, serde_json::Value) {
+        let msgs = drain(plan).await;
+        let md = msgs.iter().find_map(|m| match m {
+            Msg::OpenRun(md) => Some(md),
+            _ => None,
+        });
+        let md = md.expect("the plan opens a run");
+        (md.plan_name.clone(), md.extra["plan_args"].clone())
+    }
+
+    /// A relative plan's run is recorded as itself with its arguments as
+    /// given, as bluesky's `rel_*` plans hand their `plan_name` to the
+    /// absolute plan they run under `relative_set`: that plan's record over
+    /// the same arguments, renamed, never the positions it moves to.
+    #[tokio::test]
+    async fn a_relative_plan_records_its_own_name_and_its_arguments_as_given() {
+        let (x, y) = (|| fake("x", 10.0), || fake("y", 20.0));
+        let (mx, my) = (|| x() as Arc<dyn MovableObj>, || y() as Arc<dyn MovableObj>);
+        let pairs: Vec<(&str, Plan, Plan)> = vec![
+            (
+                "rel_scan",
+                scan_1d(vec![], mx(), rdr("xr"), -1.0, 1.0, 3),
+                rel_scan(vec![], x(), rdr("xr"), -1.0, 1.0, 3),
+            ),
+            (
+                "rel_scan",
+                scan(
+                    vec![],
+                    vec![(mx(), rdr("xr"), -1.0, 1.0), (my(), rdr("yr"), 0.0, 2.0)],
+                    3,
+                ),
+                rel_scan_nd(
+                    vec![],
+                    vec![(x(), rdr("xr"), -1.0, 1.0), (y(), rdr("yr"), 0.0, 2.0)],
+                    3,
+                ),
+            ),
+            (
+                "rel_list_scan",
+                list_scan(vec![], mx(), rdr("xr"), vec![1.0, 2.0]),
+                rel_list_scan(vec![], x(), rdr("xr"), vec![1.0, 2.0]),
+            ),
+            (
+                "rel_list_scan",
+                list_scan_nd(
+                    vec![],
+                    vec![
+                        (mx(), rdr("xr"), vec![1.0, 2.0]),
+                        (my(), rdr("yr"), vec![5.0, 6.0]),
+                    ],
+                    None,
+                ),
+                rel_list_scan_nd(
+                    vec![],
+                    vec![
+                        (x(), rdr("xr"), vec![1.0, 2.0]),
+                        (y(), rdr("yr"), vec![5.0, 6.0]),
+                    ],
+                ),
+            ),
+            (
+                "rel_grid_scan",
+                grid_scan(
+                    vec![],
+                    mx(),
+                    rdr("xr"),
+                    -1.0,
+                    1.0,
+                    3,
+                    my(),
+                    rdr("yr"),
+                    0.0,
+                    3.0,
+                    4,
+                ),
+                rel_grid_scan(
+                    vec![],
+                    x(),
+                    rdr("xr"),
+                    -1.0,
+                    1.0,
+                    3,
+                    y(),
+                    rdr("yr"),
+                    0.0,
+                    3.0,
+                    4,
+                ),
+            ),
+            (
+                "rel_grid_scan",
+                grid_scan_nd(
+                    vec![],
+                    vec![
+                        (mx(), rdr("xr"), -1.0, 1.0, 3),
+                        (my(), rdr("yr"), 0.0, 3.0, 4),
+                    ],
+                    SnakeAxes::All,
+                ),
+                rel_grid_scan_nd(
+                    vec![],
+                    vec![
+                        (x(), rdr("xr"), -1.0, 1.0, 3),
+                        (y(), rdr("yr"), 0.0, 3.0, 4),
+                    ],
+                    SnakeAxes::All,
+                ),
+            ),
+            (
+                "rel_list_grid_scan",
+                list_grid_scan(
+                    vec![],
+                    vec![
+                        (mx(), rdr("xr"), vec![1.0, 2.0]),
+                        (my(), rdr("yr"), vec![5.0]),
+                    ],
+                ),
+                rel_list_grid_scan(
+                    vec![],
+                    vec![
+                        (x(), rdr("xr"), vec![1.0, 2.0]),
+                        (y(), rdr("yr"), vec![5.0]),
+                    ],
+                ),
+            ),
+            (
+                "rel_log_scan",
+                log_scan(vec![], mx(), rdr("xr"), 1.0, 100.0, 3),
+                rel_log_scan(vec![], x(), rdr("xr"), 1.0, 100.0, 3),
+            ),
+            (
+                "rel_adaptive_scan",
+                adaptive_scan(
+                    vec![],
+                    "det",
+                    mx(),
+                    rdr("xr"),
+                    -1.0,
+                    1.0,
+                    0.1,
+                    1.0,
+                    0.5,
+                    false,
+                    0.8,
+                ),
+                rel_adaptive_scan(
+                    vec![],
+                    "det",
+                    x(),
+                    rdr("xr"),
+                    -1.0,
+                    1.0,
+                    0.1,
+                    1.0,
+                    0.5,
+                    false,
+                    0.8,
+                ),
+            ),
+            (
+                "rel_spiral",
+                spiral(
+                    vec![],
+                    mx(),
+                    rdr("xr"),
+                    my(),
+                    rdr("yr"),
+                    0.0,
+                    0.0,
+                    2.0,
+                    2.0,
+                    0.5,
+                    6,
+                    None,
+                    0.0,
+                ),
+                rel_spiral(
+                    vec![],
+                    x(),
+                    rdr("xr"),
+                    y(),
+                    rdr("yr"),
+                    0.0,
+                    0.0,
+                    2.0,
+                    2.0,
+                    0.5,
+                    6,
+                    None,
+                    0.0,
+                ),
+            ),
+            (
+                "rel_spiral_square",
+                spiral_square(
+                    vec![],
+                    mx(),
+                    rdr("xr"),
+                    my(),
+                    rdr("yr"),
+                    0.0,
+                    0.0,
+                    2.0,
+                    2.0,
+                    3,
+                    3,
+                ),
+                rel_spiral_square(
+                    vec![],
+                    x(),
+                    rdr("xr"),
+                    y(),
+                    rdr("yr"),
+                    0.0,
+                    0.0,
+                    2.0,
+                    2.0,
+                    3,
+                    3,
+                ),
+            ),
+            (
+                "rel_spiral_fermat",
+                spiral_fermat(
+                    vec![],
+                    mx(),
+                    rdr("xr"),
+                    my(),
+                    rdr("yr"),
+                    0.0,
+                    0.0,
+                    2.0,
+                    2.0,
+                    0.5,
+                    1.0,
+                    None,
+                    0.0,
+                ),
+                rel_spiral_fermat(
+                    vec![],
+                    x(),
+                    rdr("xr"),
+                    y(),
+                    rdr("yr"),
+                    0.0,
+                    0.0,
+                    2.0,
+                    2.0,
+                    0.5,
+                    1.0,
+                    None,
+                    0.0,
+                ),
+            ),
+        ];
+        for (name, abs, rel) in pairs {
+            let (_, args) = recorded(abs).await;
+            assert!(args.is_object(), "{name}: {args}");
+            assert_eq!(recorded(rel).await, (Some(name.to_owned()), args), "{name}");
+        }
+    }
+
+    /// A plan built on another is recorded as itself with its own
+    /// arguments, as bluesky's `x2x_scan` and `log_scan` are, not as the
+    /// plan it runs.
+    #[tokio::test]
+    async fn x2x_and_log_scans_record_themselves_not_the_plan_they_run() {
+        let x2x = x2x_scan(
+            vec![rdr("det")],
+            fake("th", 1.0),
+            rdr("thr"),
+            fake("tth", 2.0),
+            rdr("tthr"),
+            -1.0,
+            1.0,
+            3,
+        );
+        let args = serde_json::json!({"detectors": ["det"], "motor1": "th", "motor2": "tth",
+            "start": -1.0, "stop": 1.0, "num": 3});
+        assert_eq!(recorded(x2x).await, (Some("x2x_scan".into()), args));
+        let log = log_scan(vec![rdr("det")], fake("x", 0.0), rdr("xr"), 1.0, 100.0, 3);
+        let args = serde_json::json!({"detectors": ["det"], "motor": "x", "start": 1.0,
+            "stop": 100.0, "num": 3});
+        assert_eq!(recorded(log).await, (Some("log_scan".into()), args));
     }
 
     #[tokio::test]

@@ -365,6 +365,37 @@ where
     })
 }
 
+/// A relative plan as bluesky's `rel_*` plans run it, through
+/// `relative_set_decorator` under `reset_positions_decorator`: `inner`, the
+/// absolute plan over the arguments as given, its runs recorded as
+/// `plan_name`, every `Set` of `motors` offset by that motor's setpoint, all
+/// read before anything moves, and each returned there however it ends.
+pub(crate) fn relative(
+    plan_name: &'static str,
+    motors: Vec<Arc<dyn LocatableObj>>,
+    inner: Plan,
+) -> Plan {
+    from_start_setpoints(plan_name, motors, move |starts| {
+        let inner = recorded_as(inner, plan_name, None);
+        reset_to(offset_from(inner, &starts), &starts)
+    })
+}
+
+/// `inner` with each run it opens recorded as the plan `plan_name`, called
+/// with `plan_args` when given: the `md` bluesky hands a plan it is built on.
+pub(crate) fn recorded_as(inner: Plan, plan_name: &'static str, plan_args: Option<Value>) -> Plan {
+    msg_mutator(inner, move |m| match m {
+        Msg::OpenRun(mut meta) => {
+            meta.plan_name = Some(plan_name.to_owned());
+            if let Some(args) = &plan_args {
+                meta.extra.insert("plan_args".into(), args.clone());
+            }
+            Msg::OpenRun(meta)
+        }
+        other => other,
+    })
+}
+
 /// [`relative_set_wrapper`] over starts already read.
 pub(crate) fn offset_from(inner: Plan, starts: &[Start]) -> Plan {
     offset_sets(inner, known(starts))
