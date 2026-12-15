@@ -49,11 +49,12 @@ use std::sync::Arc;
 
 use bsrs::core::msg::{LocatableObj, MovableObj, ReadableObj};
 use bsrs::engine::md_file::default_path as default_md_path;
+use bsrs::engine::RunEngine;
 use bsrs::host::checkpoint_store::{default_path as default_ckpt_path, JsonlCheckpointStore};
 use bsrs::host::manager_lua::ManagerLuaState;
 #[cfg(test)]
 use bsrs::qs::ServerShutdown;
-use bsrs::qs::{PersistMetadata, Registry, Server, ServerBuilder};
+use bsrs::qs::{EnvironmentHook, PersistMetadata, Registry, Server, ServerBuilder};
 use clap::Parser;
 use tokio::sync::Mutex as TMutex;
 
@@ -94,6 +95,27 @@ struct Args {
     /// Callers identify themselves by `params.api_key`.
     #[arg(long)]
     permissions: Option<std::path::PathBuf>,
+
+    /// Record every environment's interruptions (pause, resume, suspend)
+    /// in an `interruptions` event stream: bluesky's
+    /// `RE.record_interruptions = True`.
+    #[arg(long)]
+    record_interruptions: bool,
+}
+
+/// What each environment this daemon opens is given before it serves.
+struct Prepare {
+    md: PersistMetadata,
+    record_interruptions: bool,
+}
+
+#[async_trait::async_trait]
+impl EnvironmentHook for Prepare {
+    async fn environment_opened(&self, re: &Arc<RunEngine>) -> bsrs::core::error::Result<()> {
+        self.md.environment_opened(re).await?;
+        re.set_record_interruptions(self.record_interruptions);
+        Ok(())
+    }
 }
 
 /// The server `args` asks for, over `reg`, with `RE.md` kept beside the
@@ -107,7 +129,10 @@ fn server_builder(args: &Args, reg: Registry, ckpt_path: &std::path::Path) -> Se
         .control_address(&args.control)
         .document_address(&args.documents)
         .registry(reg)
-        .environment_hook(Arc::new(PersistMetadata(md)));
+        .environment_hook(Arc::new(Prepare {
+            md: PersistMetadata(md),
+            record_interruptions: args.record_interruptions,
+        }));
     if let Some(addr) = &args.requests {
         sb = sb.request_address(addr);
     }
@@ -283,9 +308,8 @@ mod tests {
 
     const T: Duration = Duration::from_secs(3);
 
-    /// The server the command line `flags` asks for, over no devices,
-    /// started on free ports.
-    fn start(flags: &[&str], dir: &std::path::Path) -> (Server, ServerShutdown) {
+    /// The command line `flags`, on free ports.
+    fn args(flags: &[&str]) -> Args {
         let mut line = vec![
             "mini-beamline-qs",
             "--control",
@@ -294,8 +318,12 @@ mod tests {
             "tcp://127.0.0.1:*",
         ];
         line.extend(flags);
-        let args = Args::try_parse_from(line).unwrap();
-        let server = server_builder(&args, Registry::new(), &dir.join("ckpt.jsonl"))
+        Args::try_parse_from(line).unwrap()
+    }
+
+    /// The server `flags` asks for, over no devices.
+    fn start(flags: &[&str], dir: &std::path::Path) -> (Server, ServerShutdown) {
+        let server = server_builder(&args(flags), Registry::new(), &dir.join("ckpt.jsonl"))
             .build()
             .unwrap();
         let shutdown = server.shutdown_handle();
@@ -374,6 +402,37 @@ mod tests {
             assert_eq!(r["success"], anyone, "{flags:?}: {r}");
             let r = rpc(&req, "queue_clear", json!({"api_key": "gate-key"}));
             assert_eq!(r["success"], keyed, "{flags:?}: {r}");
+            shutdown.shutdown();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn record_interruptions_holds_for_every_environment_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        for (flags, recorded) in [(&[][..], false), (&["--record-interruptions"][..], true)] {
+            let slot = Arc::new(TMutex::new(None));
+            let ckpt = dir.path().join("ckpt.jsonl");
+            let server = server_builder(&args(flags), Registry::new(), &ckpt)
+                .engine_slot(slot.clone())
+                .build()
+                .unwrap();
+            let shutdown = server.shutdown_handle();
+            run(server);
+            let req = connect(SocketType::Req, shutdown.control_endpoint());
+            for _ in 0..2 {
+                assert_eq!(rpc(&req, "environment_open", json!({}))["success"], true);
+                let re = loop {
+                    if let Some(re) = slot.lock().await.clone() {
+                        break re;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                };
+                assert_eq!(re.record_interruptions_enabled(), recorded, "{flags:?}");
+                assert_eq!(rpc(&req, "environment_close", json!({}))["success"], true);
+                while slot.lock().await.is_some() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
             shutdown.shutdown();
         }
     }
