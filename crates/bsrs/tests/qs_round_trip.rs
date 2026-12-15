@@ -2465,6 +2465,61 @@ async fn rbac_admin_task_result_blocked_for_non_admin() {
     tokio::time::sleep(Duration::from_millis(300)).await;
 }
 
+/// `kernel_interrupt` takes the API key as every method does: the gate
+/// reads it, and the method never sees it as one of its parameters.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn kernel_interrupt_takes_the_api_key() {
+    let toml = r#"
+        default_group = "viewer"
+
+        [user_groups.viewer]
+        read_only = true
+
+        [user_groups.boss]
+        admin = true
+        allowed_plans = [".*"]
+        allowed_devices = [".*"]
+
+        [api_keys]
+        "boss-key" = "boss"
+    "#;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("permissions.toml");
+    std::fs::write(&path, toml).unwrap();
+    let server = Server::builder()
+        .control_address("tcp://127.0.0.1:*")
+        .document_address("tcp://127.0.0.1:*")
+        .registry(Registry::new())
+        .permissions_path(path)
+        .lua_evaluator(Arc::new(MockEval))
+        .build()
+        .expect("server build");
+    let shutdown = server.shutdown_handle();
+    tokio::spawn(async move {
+        let _ = server.run_async().await;
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let req = req_socket(shutdown.control_endpoint());
+    let r = rpc(&req, "environment_open", json!({"api_key": "boss-key"}));
+    assert_eq!(r["success"], true, "{r}");
+
+    let r = rpc(&req, "kernel_interrupt", json!({"interrupt_task": true}));
+    assert!(r["msg"].as_str().unwrap().contains("not admin"), "{r}");
+    let r = rpc(
+        &req,
+        "kernel_interrupt",
+        json!({"interrupt_task": true, "api_key": "boss-key"}),
+    );
+    assert_eq!(r["success"], false, "{r}");
+    assert!(
+        r["msg"].as_str().unwrap().contains("no running cell"),
+        "{r}"
+    );
+
+    shutdown.shutdown();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+}
+
 // -- QS-12: msgpack encoding -----------------------------------------------
 
 /// Send a raw msgpack request (not via the JSON `rpc` helper) and return raw response bytes.

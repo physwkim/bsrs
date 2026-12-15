@@ -60,9 +60,14 @@ pub(crate) fn dispatch(
         crate::qs::metrics::rpc_error(&req.method);
         return err(reason);
     }
+    // The API key is this gate's alone: no method takes it as a parameter.
+    let mut admitted = req.clone();
+    if let Some(params) = admitted.params.as_object_mut() {
+        params.remove("api_key");
+    }
     let resp = dispatch_admitted(
         rt,
-        req,
+        &admitted,
         registry,
         queue,
         state,
