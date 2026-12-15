@@ -4340,19 +4340,19 @@ async fn a_scan_item_steps_its_motor_in_one_run() {
     let (shutdown, sub) = spawn_server_with_documents(reg);
     let req = req_socket(shutdown.control_endpoint());
     assert_eq!(rpc(&req, "environment_open", json!({}))["success"], true);
-    let kwargs =
-        json!({"detectors": ["det1"], "motor": "m1", "start": -1.0, "stop": 1.0, "num": 3});
+    let (args, kwargs) = (json!([["det1"], "m1", -1.0, 1.0]), json!({"num": 3}));
     let r = rpc(
         &req,
         "queue_item_add",
-        json!({"item": {"name": "scan", "kwargs": kwargs, "meta": "tok-1"}}),
+        json!({"item": {"name": "scan", "args": args, "kwargs": kwargs, "meta": "tok-1"}}),
     );
     assert_eq!(r["success"], false, "{r}");
     assert_eq!(r["msg"], "item.meta must be an object", "{r}");
     let r = rpc(
         &req,
         "queue_item_add",
-        json!({"item": {"name": "scan", "kwargs": kwargs, "meta": {"gate_token": "tok-1"}}}),
+        json!({"item": {"name": "scan", "args": args, "kwargs": kwargs,
+                        "meta": {"gate_token": "tok-1"}}}),
     );
     assert_eq!(r["success"], true, "{r}");
     assert_eq!(rpc(&req, "queue_start", json!({}))["success"], true);
@@ -4392,8 +4392,8 @@ async fn a_scan_item_steps_its_motor_in_one_run() {
     shutdown.shutdown();
 }
 
-/// bluesky's `rel_scan(detectors, motor, start, stop, num=)` item, the bounds
-/// positional and `num` by keyword, scans around where the motor is when it
+/// bluesky's `rel_scan(detectors, *args, num=)` item, the motor and its
+/// bounds in `args` and `num` by keyword, scans around where the motor is when it
 /// runs, in one run, and puts the motor back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_rel_scan_item_scans_around_the_motor_and_puts_it_back() {
@@ -4439,10 +4439,10 @@ async fn a_rel_scan_item_scans_around_the_motor_and_puts_it_back() {
     shutdown.shutdown();
 }
 
-/// `scan` and `rel_scan` export their parameters as `count` does, the motor
-/// typed `Movable` so a client can tell it from the numbers beside it.
+/// `scan` and `rel_scan` export bluesky's signature, `(detectors, *args,
+/// num=None)`, as `count` exports its own.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn plans_allowed_types_a_scans_motor_as_movable() {
+async fn plans_allowed_gives_a_scans_bluesky_signature() {
     let mut reg = Registry::new();
     reg.register_plan_scan("scan");
     reg.register_plan_rel_scan("rel_scan");
@@ -4455,7 +4455,7 @@ async fn plans_allowed_types_a_scans_motor_as_movable() {
             p["description"].as_str().is_some_and(|d| !d.is_empty()),
             "{r}"
         );
-        let params: Vec<(Value, Value, Value)> = p["parameters"]
+        let params: Vec<(Value, Value, Value, Value)> = p["parameters"]
             .as_array()
             .expect("parameters")
             .iter()
@@ -4464,22 +4464,25 @@ async fn plans_allowed_types_a_scans_motor_as_movable() {
                     x["description"].as_str().is_some_and(|d| !d.is_empty()),
                     "{x}"
                 );
-                assert!(x.get("default").is_none(), "{plan} requires {x}");
                 (
                     x["name"].clone(),
                     x["kind"]["value"].clone(),
                     x["annotation"]["type"].clone(),
+                    x["default"].clone(),
                 )
             })
             .collect();
         assert_eq!(
             params,
             [
-                (json!("detectors"), json!(1), json!("typing.List[Readable]")),
-                (json!("motor"), json!(1), json!("Movable")),
-                (json!("start"), json!(1), json!("float")),
-                (json!("stop"), json!(1), json!("float")),
-                (json!("num"), json!(1), json!("int")),
+                (
+                    json!("detectors"),
+                    json!(1),
+                    json!("typing.List[Readable]"),
+                    Value::Null
+                ),
+                (json!("args"), json!(2), json!("typing.Any"), Value::Null),
+                (json!("num"), json!(3), json!("int"), json!("None")),
             ],
             "{plan}: {r}"
         );
