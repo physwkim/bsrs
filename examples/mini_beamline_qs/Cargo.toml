@@ -18,6 +18,10 @@ clap.workspace = true
 # the derive macros (`#[bsrs::lua_methods]`) are re-exported from `bsrs`.
 bsrs = { workspace = true, features = ["host", "ca"] }
 
+[dev-dependencies]
+omq.workspace = true
+tempfile = "3"
+
 [[bin]]
 name = "mini-beamline-qs"
 path = "src/main.rs"
