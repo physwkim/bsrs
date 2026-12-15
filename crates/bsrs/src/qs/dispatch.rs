@@ -300,19 +300,10 @@ fn dispatch_admitted(
         }
 
         // -- RunEngine control --------------------------------------------
-        "re_pause" => re_pause(&state, &engine, rt, &req.params),
-        "re_resume" => {
-            state.lock().unwrap().pause_pending = false;
-            re_with(&engine, rt, |re| re.resume())
-        }
-        "re_abort" => re_running(&engine, rt, "re_abort", |re| {
-            re.abort("user abort");
-            state.lock().unwrap().pause_pending = false;
-        }),
-        "re_halt" => re_running(&engine, rt, "re_halt", |re| {
-            re.halt("user halt");
-            state.lock().unwrap().pause_pending = false;
-        }),
+        "re_pause" => re_pause(&engine, rt, &req.params),
+        "re_resume" => re_with(&engine, rt, |re| re.resume()),
+        "re_abort" => re_running(&engine, rt, "re_abort", |re| re.abort("user abort")),
+        "re_halt" => re_running(&engine, rt, "re_halt", |re| re.halt("user halt")),
         "re_stop" => re_running(&engine, rt, "re_stop", |re| re.stop()),
         "re_runs" => re_runs(&state, &req.params),
         "re_metadata" => re_metadata(&engine, rt, &req.params),
@@ -803,7 +794,10 @@ fn status_response(
 ) -> Value {
     let q = queue.lock().unwrap();
     let st = state.lock().unwrap().clone();
-    let re = rt.block_on(engine.lock()).as_ref().map(|re| re.state());
+    let (re, deferred_pause) = match rt.block_on(engine.lock()).as_ref() {
+        Some(re) => (Some(re.state()), re.deferred_pause_requested()),
+        None => (None, false),
+    };
     let env_exists = re.is_some();
     let engine_paused = re == Some(crate::engine::EngineRunState::Paused);
     // The engine owns pause truth: the manager-side `EState` stays
@@ -836,8 +830,9 @@ fn status_response(
         "worker_environment_exists": env_exists,
         "worker_environment_state": if env_exists { "idle" } else { "closed" },
         "queue_stop_pending": st.queue_stop_pending,
-        // A landed pause is no longer pending.
-        "pause_pending": st.pause_pending && !paused_mid_run,
+        // The engine owns pause truth here too: a deferred pause is pending
+        // while its run runs on toward the next checkpoint.
+        "pause_pending": re == Some(crate::engine::EngineRunState::Running) && deferred_pause,
         // Every task runs in the foreground, as `executing_task`.
         "worker_background_tasks": 0,
         // Every registered device is simulated; a bsrs extension.
@@ -1651,7 +1646,6 @@ pub(crate) fn maybe_autostart(
 }
 
 fn re_pause(
-    state: &Arc<StdMutex<EngineState>>,
     engine: &Arc<Mutex<Option<Arc<RunEngine>>>>,
     rt: &tokio::runtime::Handle,
     params: &Value,
@@ -1666,21 +1660,16 @@ fn re_pause(
         .and_then(|v| v.as_str())
         .map(|s| s == "deferred")
         .unwrap_or(false);
-    // Only a queue item's running plan can be paused, as bluesky-queueserver
-    // pauses only a `running` engine: a pause with nothing to land on would
-    // leave `pause_pending` set. The check holds the state lock, so the item's
-    // run cannot end between it and the flag: the run's end clears the flag
-    // after this, or this sees the engine idle.
-    let mut st = state.lock().unwrap();
+    // Any running plan, a queue item's or a task's, as bluesky-queueserver's
+    // worker pauses whenever its RE is `running` (worker.py
+    // `_command_pause_plan_handler`).
     match re.state() {
-        S::Running if st.state == Some(EState::ExecutingQueue) => {}
-        S::Running => return err("re_pause: the running plan is not a queue item"),
+        S::Running => {}
         S::Paused => return err("re_pause: the plan is already paused"),
         S::Aborting | S::Halting => return err("re_pause: the plan is being stopped"),
         S::Idle => return err("re_pause: no plan is running"),
     }
     re.pause(defer);
-    st.pause_pending = true;
     json!({"success": true, "msg": ""})
 }
 

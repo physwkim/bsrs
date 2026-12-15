@@ -649,9 +649,6 @@ async fn run_plan_item(
         s.plans_run += 1;
         s.current_run_uid = run_uid.clone();
         s.current_item = None;
-        // A pause requested of this run ends with it: the engine resets its
-        // own pause flags when the next run starts.
-        s.pause_pending = false;
         if let Some(uid) = &run_uid {
             // Mark any prior entry for this uid as closed (shouldn't happen, but safe).
             for entry in s.re_runs.iter_mut() {

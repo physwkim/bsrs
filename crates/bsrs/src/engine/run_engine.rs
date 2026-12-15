@@ -1393,6 +1393,13 @@ impl RunEngine {
         self.ctl.is_paused.load(Ordering::SeqCst)
     }
 
+    /// Whether a deferred pause was requested and has not yet reached a
+    /// checkpoint. Bluesky's `RE.deferred_pause_requested`: a pause asked
+    /// past the run's last checkpoint stays requested until the next run.
+    pub fn deferred_pause_requested(&self) -> bool {
+        self.deferred_pause.load(Ordering::SeqCst)
+    }
+
     /// Install a SIGINT handler implementing bluesky's 3-tap pattern:
     /// 1st = `pause(false)`, 2nd = `abort`, 3rd = `halt`.
     ///

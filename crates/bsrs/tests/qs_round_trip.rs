@@ -2223,6 +2223,56 @@ async fn kernel_interrupt_aborts_the_cells_own_plan() {
     tokio::time::sleep(Duration::from_millis(300)).await;
 }
 
+/// `re_pause` pauses a plan a task runs, as bluesky-queueserver's worker
+/// pauses whatever plan its RE runs; a deferred pause is pending until the
+/// plan's next checkpoint, and the task holds the manager throughout.
+#[cfg(feature = "host")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn re_pause_pauses_a_plan_a_task_runs() {
+    let shutdown = spawn_lua_server(Registry::new());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let req = req_socket(shutdown.control_endpoint());
+    open_environment(&req).await;
+    let source = "function slow()
+            coroutine.yield(msg.open_run())
+            coroutine.yield(msg.sleep(0.6))
+            for i = 1, 200 do
+                coroutine.yield(msg.checkpoint())
+                coroutine.yield(msg.sleep(0.02))
+            end
+            coroutine.yield(msg.close_run())
+        end
+        RE:run(plan(slow))";
+    let r = rpc(&req, "lua_eval", json!({ "source": source }));
+    let uid = r["task_uid"].as_str().expect("task_uid").to_owned();
+    poll(&req, "status", json!({}), |s| s["re_state"] == "running").await;
+
+    let r = rpc(&req, "re_pause", json!({"option": "deferred"}));
+    assert_eq!(r["success"], true, "{r}");
+    let s = rpc(&req, "status", json!({}));
+    assert_eq!(
+        (&s["re_state"], &s["pause_pending"]),
+        (&json!("running"), &json!(true)),
+        "{s}"
+    );
+    let s = poll(&req, "status", json!({}), |s| s["re_state"] == "paused").await;
+    assert_eq!(s["pause_pending"], false, "{s}");
+    assert_eq!(s["manager_state"], "executing_task", "{s}");
+
+    let r = rpc(&req, "re_resume", json!({}));
+    assert_eq!(r["success"], true, "{r}");
+    poll(&req, "status", json!({}), |s| s["re_state"] == "running").await;
+    rpc(&req, "re_abort", json!({}));
+    poll(&req, "task_result", json!({"task_uid": uid}), |r| {
+        r["status"] != "running"
+    })
+    .await;
+    let s = rpc(&req, "status", json!({}));
+    assert_eq!(s["manager_state"], "idle", "{s}");
+    shutdown.shutdown();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+}
+
 /// With no cell running, an interrupt hits nothing and is refused, asked
 /// with `interrupt_task` or not.
 #[cfg(feature = "host")]
