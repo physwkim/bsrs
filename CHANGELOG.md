@@ -6,9 +6,80 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-17
+
 ### Changed
 
+- **Breaking**: the queue server's control and document sockets bind
+  `tcp://127.0.0.1:60615` and `tcp://127.0.0.1:60625` by default
+  (`ServerBuilder::default`, `bsrs qs-manager`, `bsrs console`,
+  `mini-beamline-qs`), where they bound `tcp://*`. A server that other
+  hosts reach must now be given `--control`/`--documents` (or
+  `control_address`/`document_address`) explicitly.
+- **Breaking**: `rel_scan` (`plans`, `ophyd`, `ophyd_async`) takes a
+  `LocatableObj` motor and reads its setpoint itself, where it took a
+  `MovableObj` and a `current` position. Every relative plan fails the run
+  before any move when that read fails, where it scanned around 0.
+- **Breaking**: `LuaEvaluator` requires `eval_cell`, `interrupt` and
+  `running`; `eval` is now provided.
+- **Breaking**: `Permissions::check` takes an `is_device` predicate and
+  refuses a plan item that names a registered device outside the group's
+  `allowed_devices`; `GroupPolicy` has a new public field,
+  `allowed_methods`.
+- **Breaking**: `QueuedItem::plan` returns a `Result` and refuses a meta
+  that is not an object; `QueuedItem::with_result` takes an `ItemResult`.
+- **Breaking**: `RunEngine::md_set`, `md_remove` and `md_replace` return
+  `Result`, since RE.md may be persisted. `EngineState` drops
+  `pause_pending` and `worker_background_tasks`, and `EState` gains
+  `ExecutingTask`.
+- The `rel_` plans record themselves and the args as given in their
+  start document, as bluesky does, not the absolute plan they run.
 - EPICS backends move to epics-rs 0.38.2 from 0.38.1.
+
+### Added
+
+- `ServerBuilder::request_address` (`--requests`): an opt-in PUB socket
+  carrying every RBAC-admitted request without its keys, numbered by
+  `run_id` and `seq` and under the control socket's CURVE key.
+- Per-group `allowed_methods` in `permissions.toml`, and the client API
+  key from `BSRS_QS_API_KEY` in every `bsrs qs` subcommand.
+- `kernel_interrupt` for `lua_eval`, which also aborts a plan the cell
+  started; a cell's or `function_execute`'s meta reaches every run it
+  opens.
+- `RunEngine::persist_md` and `engine::MdFile`: RE.md and its `scan_id`
+  survive a restart; the daemons keep them in `--metadata`.
+- `Registry::register_plan_*` for `mv`, `scan`, `rel_scan`, `list_scan`,
+  `rel_list_scan`, `grid_scan`, `rel_grid_scan`, `inner_product_scan` and
+  `log_scan`, each bound to bluesky's signature, which `plans_allowed`
+  reports; `bsrs qs-manager` and `bsrs console` serve `mv`, `scan` and
+  `rel_scan`.
+- `grid_scan_nd`, `rel_grid_scan_nd`, `rel_scan_nd`, `rel_list_scan_nd`
+  and `stubs::mv_many_with`, for any number of motors.
+- `status` reports `devices_simulated` (`NamedObj::simulated`).
+- `mini-beamline-qs`: `--requests`, `--permissions`,
+  `--record-interruptions`, and every IOC motor, detector and queue plan.
+
+### Fixed
+
+- `bsrs qs` speaks CURVE when `QSERVER_ZMQ_PUBLIC_KEY` is set.
+- `re_abort`, `re_halt` and `re_stop` are refused with no plan running;
+  `re_pause` pauses any running plan; a `lua_eval` or `function_execute`
+  cell holds the manager in `executing_task`.
+- `status` reports the RunEngine's state as `re_state`; `task_status` and
+  `task_result` answer an unknown task as `not_found`; history lists every
+  item's runs as `run_uids`.
+- A queue item keeps its meta, and bluesky's `count(detectors, num)` item
+  is read rather than dropped.
+- `kernel_interrupt` works with `permissions.toml` loaded; `api_key` no
+  longer reaches the method's params.
+- A `lua_eval` cell runs once, its errors name the client's chunk, and
+  after an environment reopen it drives the new engine. Console prompt
+  input runs as `lua_eval`, through the permission check.
+- `open_run` writes a run's new `scan_id` once and refuses md naming
+  `uid` or `time`; `run_async_with` applies its md and subscriptions only
+  once the run claims the engine.
+- `rel_scan` returns its motor after an abort too.
+- `MdFile::save` is durable on Windows.
 
 ## [0.7.1] - 2026-12-15
 
