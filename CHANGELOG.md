@@ -6,6 +6,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- EPICS backends move to epics-rs 0.38.2 from 0.38.1.
+
 ## [0.7.1] - 2026-12-15
 
 ### Changed
