@@ -6,6 +6,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-18
+
+### Fixed
+
+- The lockfile moves pin-project-lite to 0.2.19 from 0.2.17, which
+  crates.io has yanked and which `cargo install --locked bsrs` 0.8.0
+  still resolves.
+
 ## [0.8.0] - 2026-12-17
 
 ### Changed
