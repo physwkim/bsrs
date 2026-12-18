@@ -203,8 +203,15 @@ pub fn try_start(bin: &str, example: &str, ca: u16, pva: u16) -> Option<Child> {
             panic!("{bin} did not reach its shell in {BOOT_TIMEOUT:?}");
         }
     };
-    let ca_udp_taken = log.contains(&format!("UDP search responder bind 0.0.0.0:{ca}\""))
-        && log.contains("AddrInUse");
+    // The bind address is EPICS_CAS_INTF_ADDR_LIST's, which the caller sets.
+    let ca_port = format!(":{ca}");
+    let ca_udp_taken = log.lines().any(|l| {
+        l.contains("AddrInUse")
+            && l.split("UDP search responder bind ").skip(1).any(|bind| {
+                bind.split_once('"')
+                    .is_some_and(|(a, _)| a.ends_with(&ca_port))
+            })
+    });
     let ca_tcp_taken = log.contains("Configured TCP port was unavailable");
     let pva_taken = log.contains(&format!("unable to bind port {pva},"));
     if ready && !ca_tcp_taken && !pva_taken {
